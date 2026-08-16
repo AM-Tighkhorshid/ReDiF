@@ -96,7 +96,7 @@ def parse_args():
                         "the trajectory close to the ODE path while leaving enough exploration for PPO.")
 
     # --- (noise, class) pair pool -------------------------------------------------------------
-    p.add_argument("--num_pairs", type=int, default=1000, help="Size of the fixed (z_T, class) pool.")
+    p.add_argument("--num_pairs", type=int, default=50000, help="Size of the fixed (z_T, class) pool.")
     p.add_argument("--num_classes_used", type=int, default=1000,
                    help="Restrict the pool to the first K ImageNet classes (K=1000 => all).")
     p.add_argument("--pool_seed", type=int, default=1234)
@@ -122,7 +122,7 @@ def parse_args():
                         "repeats and costs ~25x more teacher NFE than caching. Prefer raising --num_pairs. "
                         "Only useful as an ablation, and then lower --teacher_steps (e.g. 32).")
     p.add_argument("--precompute_only", action="store_true")
-    p.add_argument("--precompute_batch", type=int, default=64)
+    p.add_argument("--precompute_batch", type=int, default=128)
 
     # --- RL / PPO -----------------------------------------------------------------------------
     p.add_argument("--num_epochs", type=int, default=20)
