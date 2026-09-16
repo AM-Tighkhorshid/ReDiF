@@ -388,6 +388,7 @@ def main(_):
         ["clip", "dino", "perception"],
         ["clip", "dino", "perception", "lpips"],
         ["mse"],
+        ["kl"]
     ]
     base_run_name = FLAGS.config.run_name or "draft"
 

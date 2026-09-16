@@ -48,6 +48,59 @@ Reward types
                 (teacher as reference distribution) is used here rather than
                 the reverse KL.
 
+Preference rewards (non-differentiable by construction)
+-------------------------------------------------------
+The rewards above all measure agreement with the teacher, so their optimum IS
+the teacher. The group below does something different: it injects a preference
+the teacher does not have. Each is built on a counting operation - an
+indicator, a threshold, a set cardinality - whose gradient is zero almost
+everywhere. That is deliberate. They are not rewards we chose not to
+differentiate; they are rewards that cannot be differentiated, and they exist
+to support the claim that a terminal reward optimized by policy gradients can
+carry objectives no per-step supervised target and no pathwise gradient can
+express.
+
+"hue_band"      - fraction of colourful, non-dark pixels whose hue falls in a
+                  target band. Shifts the palette.
+"edge_density"  - -|edge_fraction - target|. Pushes toward more or less fine
+                  detail.
+"palette_count" - -|distinct quantized colours - target|. Produces a flat,
+                  posterized look.
+"jpeg"          - negative JPEG-encoded size in kilobytes, i.e. the
+                  compressibility reward from DDPO (Black et al. 2023). The
+                  encoder is an entire discrete pipeline - 8x8 DCT, integer
+                  quantization tables, run-length and Huffman coding - and its
+                  output is a byte count. Nothing about it is differentiable,
+                  and unlike the three above there is no natural soft
+                  relaxation, which makes it the strongest of the four for the
+                  claim. Pushes toward flat, low-detail, few-edge images.
+"jpeg_target"   - -|kb - target|, for when you want a specific complexity
+                  rather than the minimum.
+"hue_band_soft" - a DIFFERENTIABLE stand-in for "hue_band", and the only
+                  reward in this file not wrapped in `torch.no_grad()`. It is
+                  the control arm and nothing else: run it with direct reward
+                  backpropagation to show the soft version CAN be optimized
+                  that way, then run "hue_band" to show the hard version
+                  cannot move at all. Without that pair, "non-differentiable"
+                  is an adjective rather than a measurement. Do not use it for
+                  the PPO rows - the whole point is that PPO does not need it.
+
+These names accept colon-separated arguments, so a beta sweep needs no code
+edit:
+
+    config.reward_types = ["clip", "hue_band:0:60:1.0"]      # warm, weight 1.0
+    config.reward_types = ["clip", "hue_band:180:240:0.5"]   # cool,  weight 0.5
+    config.reward_types = ["clip", "edge_density:0.05:1.0"]  # smoother
+    config.reward_types = ["clip", "palette_count:8:1.0"]
+
+The trailing number is the weight applied to that term before the composite
+sum, i.e. beta in R = S_CLIP + beta * R_pref.
+
+EXPECT REWARD HACKING from this group. The cheapest way to maximize the
+fraction of warm pixels is to make the entire image orange. Sweep beta rather
+than picking one value, and report the trade-off against FID and teacher
+similarity rather than the preference metric alone.
+
 Notes on why every encoder call below is wrapped in `torch.no_grad()`
 ----------------------------------------------------------------------
 In DDPO-style PPO, the reward is a black-box scalar, not a differentiable
@@ -62,6 +115,9 @@ added directly to the PPO loss instead of used as a reward), that must be
 implemented separately in the training script with the encoder's gradients
 allowed to flow into the student's log-prob term's inputs - it should NOT be
 bolted onto these reward functions.
+
+The single exception is `hue_band_soft`, described above, which exists only so
+that a direct-backpropagation baseline has something it can differentiate.
 """
 
 import os
@@ -119,8 +175,8 @@ def _pil_or_tensor_to_tensor(images, size: int, mean, std, device) -> torch.Tens
 def _to_float_tensor(images, device) -> torch.Tensor:
     """
     Convert images to a (B,C,H,W) float32 tensor in [0,1] on `device`,
-    WITHOUT any normalization. Used for pixel-space MSE and for the
-    histogram-based KL reward.
+    WITHOUT any normalization. Used for pixel-space MSE, the histogram-based
+    KL reward, and every preference reward.
     """
     if isinstance(images, (list, tuple)) and isinstance(images[0], Image.Image):
         t = Compose([ToTensor()])
@@ -134,6 +190,23 @@ def _to_float_tensor(images, device) -> torch.Tensor:
         return imgs
 
     raise TypeError(f"Images must be list[PIL.Image] or torch.Tensor, got {type(images)}")
+
+
+def _to_float_tensor_keepgrad(images, device) -> torch.Tensor:
+    """Like `_to_float_tensor`, but never detaches a tensor input.
+
+    Only `hue_band_soft` uses this. `_to_float_tensor` calls `.to(dtype=...)`,
+    which preserves the graph, but the [0,255] rescale branch compares
+    `imgs.max()` against a threshold and that comparison forces a sync; more
+    importantly a caller passing PIL images has already destroyed the graph.
+    Keeping this separate makes the distinction explicit rather than implicit.
+    """
+    if not isinstance(images, torch.Tensor):
+        raise TypeError(
+            "hue_band_soft needs a tensor that still carries a graph; it was given "
+            f"{type(images)}. Pass the VAE output directly, not PIL images."
+        )
+    return images.to(device=device, dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +475,6 @@ def perception_encoder_feature_extractor(device="cuda", model_name="vit_pe_core_
     import timm
     from huggingface_hub import logout as _hf_logout
 
-    
     os.environ.pop("HF_TOKEN", None)
     os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
     os.environ.pop("HUGGINGFACE_HUB_TOKEN", None)
@@ -549,6 +621,244 @@ def aesthetic_reward_fn(student_pipeline):
     return reward_fn
 
 
+# ===========================================================================
+# Preference rewards: non-differentiable by construction
+#
+# Everything above measures agreement with the teacher, so its optimum is the
+# teacher. The group below injects a preference the teacher does not have.
+# Each is built on a counting operation whose gradient is zero almost
+# everywhere; see the module docstring for why that is the point rather than
+# an oversight.
+# ===========================================================================
+
+def rgb_to_hsv(img: torch.Tensor):
+    """(B,3,H,W) in [0,1] -> (hue in [0,360), saturation in [0,1], value in [0,1])."""
+    r, g, b = img[:, 0], img[:, 1], img[:, 2]
+    mx, _ = img.max(dim=1)
+    mn, _ = img.min(dim=1)
+    d = mx - mn
+
+    h = torch.zeros_like(mx)
+    safe = d > 1e-8
+    # piecewise hue: the branch is chosen by which channel is the maximum
+    rmax = safe & (mx == r)
+    gmax = safe & (mx == g) & ~rmax
+    bmax = safe & (mx == b) & ~rmax & ~gmax
+    h[rmax] = (60.0 * ((g - b)[rmax] / d[rmax])) % 360.0
+    h[gmax] = 60.0 * ((b - r)[gmax] / d[gmax]) + 120.0
+    h[bmax] = 60.0 * ((r - g)[bmax] / d[bmax]) + 240.0
+    h = h % 360.0
+
+    s = torch.where(mx > 1e-8, d / mx.clamp_min(1e-8), torch.zeros_like(mx))
+    return h, s, mx
+
+
+def _in_hue_band(h, lo, hi):
+    """Membership in a hue band, handling the wrap at 360 (e.g. 330->30 for reds)."""
+    lo, hi = lo % 360.0, hi % 360.0
+    return (h >= lo) & (h <= hi) if lo <= hi else (h >= lo) | (h <= hi)
+
+
+def hue_band_reward_fn(teacher_pipeline, student_pipeline,
+                       lo=0.0, hi=60.0, weight=1.0, sat_min=0.20, val_min=0.15):
+    """Fraction of colourful, non-dark pixels whose hue lies in [lo, hi].
+
+    The saturation and value floors matter. Hue is undefined for grey and
+    numerically unstable for very dark pixels, so without them a night scene
+    scores essentially at random and the reward measures noise rather than
+    colour. Pixels below either floor are excluded from both the numerator and
+    the denominator rather than counted as misses: an image that is
+    legitimately mostly grey should be neutral under this reward, not punished
+    by it.
+
+    Quote the floors alongside the metric if hue_frac appears in the paper.
+    """
+    device = student_pipeline.device
+
+    def reward_fn(student_images, teacher_images=None, prompts=None):
+        s = _to_float_tensor(student_images, device)
+        with torch.no_grad():
+            h, sat, val = rgb_to_hsv(s.clamp(0, 1))
+            valid = (sat >= sat_min) & (val >= val_min)
+            hit = _in_hue_band(h, lo, hi) & valid          # indicator: gradient is zero
+            n_valid = valid.flatten(1).sum(dim=1).clamp_min(1)
+            frac = hit.flatten(1).sum(dim=1).float() / n_valid.float()
+            colourful = n_valid.float() / max(valid[0].numel(), 1)
+        info = {"hue_frac": frac.tolist(), "colourful_frac": colourful.tolist(),
+                "band": [lo, hi], "sat_min": sat_min, "val_min": val_min}
+        return (weight * frac).tolist(), info
+
+    return reward_fn
+
+
+def hue_band_soft_reward_fn(teacher_pipeline, student_pipeline,
+                            lo=0.0, hi=60.0, weight=1.0, sharpness=15.0,
+                            sat_min=0.20, val_min=0.15):
+    """DIFFERENTIABLE stand-in for `hue_band` - the control arm, and nothing else.
+
+    Replaces the indicator with a Gaussian bump centred on the band and the
+    hard saturation/value floors with sigmoids, and deliberately does NOT run
+    under `torch.no_grad()`, so a pathwise gradient can flow back into the
+    student. Returns a tensor rather than a list for the same reason.
+
+    Use it only for the direct-backpropagation baseline. Running it under PPO
+    would defeat the purpose: the claim is that PPO does not need a
+    differentiable form of the preference, and demonstrating that requires the
+    hard version on the PPO rows.
+    """
+    device = student_pipeline.device
+    centre = ((lo + hi) / 2.0) % 360.0
+    half = max((hi - lo) / 2.0, 1.0)
+
+    def reward_fn(student_images, teacher_images=None, prompts=None):
+        s = _to_float_tensor_keepgrad(student_images, device).clamp(0, 1)
+        h, sat, val = rgb_to_hsv(s)
+        dh = torch.remainder(h - centre + 180.0, 360.0) - 180.0    # signed circular distance
+        member = torch.exp(-0.5 * (dh / half) ** 2 * (sharpness / 15.0))
+        w = torch.sigmoid((sat - sat_min) * 20.0) * torch.sigmoid((val - val_min) * 20.0)
+        frac = (member * w).flatten(1).sum(dim=1) / w.flatten(1).sum(dim=1).clamp_min(1e-6)
+        return weight * frac, {"hue_frac_soft": frac.detach().tolist()}
+
+    return reward_fn
+
+
+def _edge_fraction(imgs_u8: np.ndarray):
+    """Returns (fractions, backend). imgs_u8: (B,H,W) uint8 grayscale."""
+    try:
+        import cv2
+        fr = [float((cv2.Canny(im, 100, 200) > 0).mean()) for im in imgs_u8]
+        return fr, "canny"
+    except Exception:                                              # noqa: BLE001
+        # Thresholded gradient magnitude. Still a hard threshold, so still
+        # non-differentiable, but it is NOT Canny - no non-maximum suppression
+        # and no hysteresis - and the two give different absolute edge
+        # fractions. The backend is reported in info so a figure caption can
+        # say which produced it; do not mix runs from both in one plot.
+        fr = []
+        for im in imgs_u8:
+            g = im.astype(np.float32) / 255.0
+            gx = np.zeros_like(g)
+            gy = np.zeros_like(g)
+            gx[:, 1:-1] = g[:, 2:] - g[:, :-2]
+            gy[1:-1, :] = g[2:, :] - g[:-2, :]
+            fr.append(float((np.sqrt(gx ** 2 + gy ** 2) > 0.20).mean()))
+        return fr, "sobel_threshold"
+
+
+def edge_density_reward_fn(teacher_pipeline, student_pipeline, target=0.10, weight=1.0):
+    """-|edge_fraction - target|. A higher target pushes toward busier, more
+    textured images; a lower one toward flatter, smoother ones."""
+    device = student_pipeline.device
+
+    def reward_fn(student_images, teacher_images=None, prompts=None):
+        s = _to_float_tensor(student_images, device)
+        with torch.no_grad():
+            gray = (0.299 * s[:, 0] + 0.587 * s[:, 1] + 0.114 * s[:, 2]).clamp(0, 1)
+            u8 = (gray * 255).round().to(torch.uint8).cpu().numpy()
+        fr, backend = _edge_fraction(u8)
+        fr = np.asarray(fr, dtype=np.float32)
+        rew = -np.abs(fr - target) * weight
+        return rew.tolist(), {"edge_fraction": fr.tolist(), "target": target,
+                              "backend": backend}
+
+    return reward_fn
+
+
+def palette_count_reward_fn(teacher_pipeline, student_pipeline,
+                            target_colors=8, weight=1.0, levels=16):
+    """-|distinct quantized colours - target| / target.
+
+    Colours are counted after quantizing each channel to `levels` bins, so the
+    score is the cardinality of a set of integer triplets - about as
+    non-differentiable as a reward gets. Normalised by target so the scale does
+    not depend on how many colours were requested.
+
+    Resolution-dependent: a 512x512 image has more opportunities to occupy
+    distinct quantization bins than a 64x64 one, so do not compare raw
+    n_colors across the ImageNet-64 and COCO branches.
+    """
+    device = student_pipeline.device
+
+    def reward_fn(student_images, teacher_images=None, prompts=None):
+        s = _to_float_tensor(student_images, device)
+        with torch.no_grad():
+            q = (s.clamp(0, 1) * (levels - 1)).round().to(torch.int64)        # (B,3,H,W)
+            code = q[:, 0] * levels * levels + q[:, 1] * levels + q[:, 2]     # (B,H,W)
+            counts = [int(torch.unique(c).numel()) for c in code]
+        counts_a = np.asarray(counts, dtype=np.float32)
+        rew = -np.abs(counts_a - target_colors) / max(target_colors, 1) * weight
+        return rew.tolist(), {"n_colors": counts, "target": target_colors,
+                              "levels": levels}
+
+    return reward_fn
+
+
+def _jpeg_kb(imgs_u8: "np.ndarray", quality: int = 95):
+    """Encoded size in kilobytes for each image. imgs_u8: (B,H,W,3) uint8.
+
+    The byte count IS the reward signal. There is no relaxation of it: a JPEG
+    encoder quantizes DCT coefficients against fixed integer tables and then
+    entropy-codes the result, so the output is a step function of the input
+    with zero gradient between steps. That is why this reward is the cleanest
+    demonstration in this file - for hue and edges one can at least imagine a
+    soft surrogate, and for this one cannot.
+    """
+    import io
+    from PIL import Image as _Image
+    out = []
+    for im in imgs_u8:
+        buf = io.BytesIO()
+        _Image.fromarray(im, mode="RGB").save(buf, format="JPEG", quality=quality)
+        out.append(buf.tell() / 1024.0)
+    return out
+
+
+def jpeg_reward_fn(teacher_pipeline, student_pipeline, weight=1.0, quality=95,
+                   scale_kb=100.0):
+    """Negative JPEG size: reward = -weight * kb / scale_kb.
+
+    Divided by `scale_kb` so that a weight near 1 is comparable to a CLIP
+    cosine similarity (which lives in roughly [0.8, 0.95]). A 512x512 SD sample
+    encodes to something on the order of 50-200 kB, so without the division a
+    weight of 1 would swamp every other term in the composite and the run would
+    optimize nothing but file size. Check the logged `jpeg_kb` on the first
+    epoch and adjust `scale_kb` if your images sit far outside that range.
+    """
+    device = student_pipeline.device
+
+    def reward_fn(student_images, teacher_images=None, prompts=None):
+        s = _to_float_tensor(student_images, device)
+        with torch.no_grad():
+            u8 = (s.clamp(0, 1) * 255).round().to(torch.uint8)
+            u8 = u8.permute(0, 2, 3, 1).cpu().numpy()        # (B,H,W,3)
+        kb = np.asarray(_jpeg_kb(u8, quality), dtype=np.float32)
+        rew = -weight * kb / max(scale_kb, 1e-6)
+        return rew.tolist(), {"jpeg_kb": kb.tolist(), "quality": quality,
+                              "scale_kb": scale_kb}
+
+    return reward_fn
+
+
+def jpeg_target_reward_fn(teacher_pipeline, student_pipeline, target_kb=40.0,
+                          weight=1.0, quality=95, scale_kb=100.0):
+    """-weight * |kb - target_kb| / scale_kb, for a specific complexity rather
+    than the minimum. Useful when the monotone version collapses images to flat
+    colour fields before the preference is visible as anything else."""
+    device = student_pipeline.device
+
+    def reward_fn(student_images, teacher_images=None, prompts=None):
+        s = _to_float_tensor(student_images, device)
+        with torch.no_grad():
+            u8 = (s.clamp(0, 1) * 255).round().to(torch.uint8)
+            u8 = u8.permute(0, 2, 3, 1).cpu().numpy()
+        kb = np.asarray(_jpeg_kb(u8, quality), dtype=np.float32)
+        rew = -weight * np.abs(kb - target_kb) / max(scale_kb, 1e-6)
+        return rew.tolist(), {"jpeg_kb": kb.tolist(), "target_kb": target_kb,
+                              "quality": quality}
+
+    return reward_fn
+
+
 # ---------------------------------------------------------------------------
 # Composite reward (the single entry-point used by the training script)
 # ---------------------------------------------------------------------------
@@ -578,10 +888,45 @@ _REWARD_BUILDERS = {
     ),
 }
 
+# Preference rewards take arguments, so they are registered separately with the
+# names of their positional arguments in order. A reward_type of
+# "hue_band:0:60:1.0" is parsed into hue_band_reward_fn(lo=0., hi=60., weight=1.).
+_PREFERENCE_BUILDERS = {
+    "hue_band":      (hue_band_reward_fn,      ["lo", "hi", "weight"]),
+    "hue_band_soft": (hue_band_soft_reward_fn, ["lo", "hi", "weight"]),
+    "edge_density":  (edge_density_reward_fn,  ["target", "weight"]),
+    "palette_count": (palette_count_reward_fn, ["target_colors", "weight"]),
+    "jpeg":          (jpeg_reward_fn,          ["weight", "quality"]),
+    "jpeg_target":   (jpeg_target_reward_fn,   ["target_kb", "weight"]),
+}
+
+_INT_ARGS = {"target_colors", "levels", "quality"}
+
+
+def parse_preference_spec(spec: str):
+    """'hue_band:0:60:1.0' -> (builder, {'lo':0.0,'hi':60.0,'weight':1.0}), or None
+    if `spec` does not name a preference reward."""
+    name, *args = spec.split(":")
+    if name not in _PREFERENCE_BUILDERS:
+        return None
+    builder, argnames = _PREFERENCE_BUILDERS[name]
+    if len(args) > len(argnames):
+        raise ValueError(
+            f"'{spec}' passes {len(args)} arguments but '{name}' takes at most "
+            f"{len(argnames)}: {argnames}.")
+    kwargs = {}
+    for k, v in zip(argnames, args):
+        kwargs[k] = int(float(v)) if k in _INT_ARGS else float(v)
+    return builder, kwargs
+
 
 def get_reward_fn(reward_types: Union[str, List[str]], teacher_pipeline, student_pipeline):
     """
     Build a composite reward that sums all requested reward types.
+
+    Reward names may carry colon-separated arguments for the preference
+    rewards, e.g. "hue_band:0:60:1.0". The plain names behave exactly as
+    before.
 
     Returns
     -------
@@ -596,11 +941,17 @@ def get_reward_fn(reward_types: Union[str, List[str]], teacher_pipeline, student
     reward_fns = []
     for rtype in reward_types:
         builder = _REWARD_BUILDERS.get(rtype)
-        if builder is None:
-            raise ValueError(
-                f"Unknown reward_type: '{rtype}'. Choose from: {sorted(_REWARD_BUILDERS)}."
-            )
-        reward_fns.append(builder(teacher_pipeline, student_pipeline))
+        if builder is not None:
+            reward_fns.append(builder(teacher_pipeline, student_pipeline))
+            continue
+
+        spec = parse_preference_spec(rtype)
+        if spec is None:
+            known = sorted(_REWARD_BUILDERS) + [f"{k}[:args]"
+                                                for k in sorted(_PREFERENCE_BUILDERS)]
+            raise ValueError(f"Unknown reward_type: '{rtype}'. Choose from: {known}.")
+        pref_builder, kwargs = spec
+        reward_fns.append(pref_builder(teacher_pipeline, student_pipeline, **kwargs))
 
     def composite_reward_fn(student_images, teacher_images, prompts=None):
         total_np = None
@@ -612,7 +963,8 @@ def get_reward_fn(reward_types: Union[str, List[str]], teacher_pipeline, student
                 if isinstance(rew, torch.Tensor)
                 else np.array(rew, dtype=np.float32)
             )
-            details[rtype] = rew_np.tolist()
+            # strip the ":args" suffix so log keys stay readable across a sweep
+            details[rtype.split(":")[0]] = rew_np.tolist()
             total_np = rew_np if total_np is None else total_np + rew_np
 
         return total_np.tolist(), details

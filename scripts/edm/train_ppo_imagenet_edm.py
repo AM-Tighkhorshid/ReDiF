@@ -96,7 +96,7 @@ def parse_args():
                         "the trajectory close to the ODE path while leaving enough exploration for PPO.")
 
     # --- (noise, class) pair pool -------------------------------------------------------------
-    p.add_argument("--num_pairs", type=int, default=50000, help="Size of the fixed (z_T, class) pool.")
+    p.add_argument("--num_pairs", type=int, default=1000, help="Size of the fixed (z_T, class) pool.")
     p.add_argument("--num_classes_used", type=int, default=1000,
                    help="Restrict the pool to the first K ImageNet classes (K=1000 => all).")
     p.add_argument("--pool_seed", type=int, default=1234)

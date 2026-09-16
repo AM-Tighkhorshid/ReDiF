@@ -35,10 +35,7 @@ DRaFT paper mainly uses), and --grad_checkpoint recomputes activations instead o
 
 Usage (matched against a PPO run)
 ---------------------------------
-  python train_draft_imagenet_edm.py --edm_repo ../../edm \\
-      --student_steps 8 --reward_fn clip+dino+perception \\
-      --lora_rank 4 --lr 3e-4 --eta 1.0 --kl_coeff 0 \\
-      --sample_batch_size 32 --num_batches_per_epoch 1 --num_epochs 100
+  python scripts/edm/train_draft_imagenet_edm.py --edm_repo ../../edm --student_steps 8 --reward_fn clip+dino+perception --lora_rank 4 --lr 3e-4 --eta 1.0 --kl_coeff 0 --sample_batch_size 32 --num_batches_per_epoch 1 --num_epochs 100
 """
 
 import argparse

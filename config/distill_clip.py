@@ -58,7 +58,7 @@ def get_config():
     sample.num_steps = 50            # teacher denoising steps
     sample.eta = 1.0
     sample.guidance_scale = 5.0
-    sample.batch_size = 8            # per-GPU rollout batch size
+    sample.batch_size = 8           # per-GPU rollout batch size
     # Number of rollout batches to gather before each optimizer step. This
     # directly determines Accelerate's gradient_accumulation_steps together
     # with `student.num_steps` - see scripts/train_ppo_coco.py for the exact
@@ -132,5 +132,7 @@ def get_config():
         "A colorful wildflower plain under a bright sky",
     ]
     config.eval.freq = 1  # run + save eval images every N epochs
+
+    config.train.cfg = False
 
     return config
