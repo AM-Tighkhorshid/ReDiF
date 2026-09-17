@@ -1,61 +1,59 @@
 """
 evaluate_sd.py -- FID / CLIP / PRDC for the SD v1.5 branch.
 
-WHAT CHANGED relative to the previous version
-    1. The student can now be either a FULL diffusers directory (as before) or a LoRA ADAPTER
-       loaded onto a base pipeline:
+SELECTING A CHECKPOINT
+    You name a run directory and the FOLDER you want evaluated; the script works out by itself
+    whether that folder is a full diffusers pipeline or a LoRA adapter, and loads it accordingly.
 
-           # full model, exactly as before
-           --student_model  <run>/student_model
+        --run_dir <run> --checkpoint best_adapter
+        --run_dir <run> --checkpoint adapter_epoch_15
+        --run_dir <run> --checkpoint student_model
+        --student  <run>/best_adapter          # same thing, one path instead of two
 
-           # LoRA adapter only (preferred: the adapter is what was actually trained)
-           --student_lora   <run>/best_model
-           --student_base   <base pipeline the adapter was trained on>
+        --run_dir <run> --list_checkpoints     # what is in there, and what kind each one is
 
-       --student_base defaults to --teacher_model, which is correct ONLY IF
-       config.pretrained.model and config.student.model are the same snapshot. They are in
-       config/distill_clip.py as shipped; if you ever point them at different checkpoints, pass
-       --student_base explicitly. An adapter loaded onto the wrong base is not an error, it is a
-       silently wrong number.
+    Detection, in order:
+        model_index.json present                             -> full pipeline
+        adapter_info.json, or a top-level *.bin/*.safetensors -> LoRA adapter
+    Nothing else is guessed. A full save never keeps weights at its top level (they sit in unet/,
+    vae/, text_encoder/), so the two layouts cannot be confused. If a folder matches neither, the
+    script prints what it found and stops rather than evaluating something you did not mean.
 
-    2. Sampling hyperparameters are now explicit arguments and are written into the results file:
-       --guidance_scale (previously left at the pipeline default of 7.5 and never recorded),
-       --eta, --gen_seed. The defaults reproduce the old behaviour exactly, so previously
-       computed metrics remain comparable.
+    --student_model and --student_lora still work, but they no longer FORCE a mode: the folder's
+    contents decide and a mismatch prints a note. So a run that saves its best checkpoint in
+    full AND writes per-epoch adapters is evaluated with the same command either way.
 
-       These are INFERENCE-time settings. Nothing about the step count or the guidance scale is
-       stored in a LoRA adapter, so the two modes are told the same thing here. The one thing
-       that IS stored in the model directory is the scheduler config, which is why --scheduler
-       exists: a full student_model/ carries the DDIM config the harness trained with, while a
-       bare base pipeline may carry PNDM. Forcing DDIM makes the two modes comparable.
+THE ADAPTER'S BASE MODEL
+    An adapter is a delta; it needs the weights it was trained on. The base is taken from, in
+    order: --student_base, then a base-model field in adapter_info.json, then --teacher_model.
+    That last fallback is right only while config.pretrained.model == config.student.model. An
+    adapter on the wrong base is not an error, it is a silently wrong number -- so the resolved
+    base and where it came from are printed at startup and stored in the results JSON.
 
-    3. --gen_seed gives every image a deterministic per-index generator, so the teacher and the
-       student see the same initial noise for the same prompt -- the same pairing the training
-       script enforces via sample_shared_initial_latent().
+SAMPLING HYPERPARAMETERS ARE NOT STORED IN A CHECKPOINT
+    Step count, guidance scale and eta are inference-time arguments, so both modes are told the
+    same thing here and all three are recorded. The one thing a model DIRECTORY does carry is
+    the scheduler config: a full student_model/ ships the DDIM config the harness trained with,
+    a bare base pipeline may ship PNDM. --scheduler ddim (the default) forces them to agree,
+    which is what makes a full checkpoint and an adapter comparable at all.
 
-    4. If a FULL model directory contains LoRA weights inside unet/ (see the warning printed at
-       load time), they are re-attached instead of being silently dropped. See the module note
-       "LoRA weights in a full save" below.
+LoRA WEIGHTS HIDING IN A FULL SAVE
+    When use_lora=True the LoRA modules are submodules of the UNet, so pipeline.save_pretrained
+    writes their tensors into unet/ under keys containing "_lora.". But from_pretrained rebuilds
+    the UNet with the DEFAULT attention processors, which do not own those parameters: diffusers
+    logs them as unexpected keys and drops them. A full save of a LoRA run, loaded naively, is
+    the BASE model. This script detects that and re-attaches them with a loud warning -- any
+    metric computed from such a directory before this fix was the base model's metric.
 
-LoRA weights in a full save
-    train_baselines_coco.py saves best_model with save_attn_procs (adapter only) and
-    student_model with pipeline.save_pretrained (everything). When use_lora=True, the LoRA
-    modules are submodules of the UNet, so save_pretrained writes their tensors into
-    unet/diffusion_pytorch_model.safetensors under keys containing "_lora.". But
-    StableDiffusionPipeline.from_pretrained rebuilds the UNet with the DEFAULT attention
-    processors, which do not own those parameters -- diffusers reports them as unexpected keys
-    (a log line, not an exception) and drops them. A student_model/ evaluated naively is then
-    the BASE model, and its metrics are the teacher's architecture with none of the training.
-    This script detects that case and re-attaches the weights. Run inspect_checkpoints.py to see
-    which of your runs are affected.
-
-best_model and student_model are NOT the same weights
-    best_model is the epoch with the best eval reward; student_model is the final epoch. Choosing
-    per-row whichever one loads cleanly would mix two checkpoint-selection rules inside one
-    table. Pick one policy for the whole table and record it.
+WHICH CHECKPOINT IS "THE" MODEL
+    best_adapter / best_model is the best-reward epoch; student_model is usually the final one.
+    Those are different weights, not different formats. Pick one policy for the whole table and
+    record it; the checkpoint name goes into every results file so this stays auditable.
 """
 
 import os
+import glob
+import sys
 import json
 import torch
 from diffusers import StableDiffusionPipeline, DDIMScheduler
@@ -79,14 +77,22 @@ parser.add_argument("--coco_root", default="coco_dataset", help="Root folder of 
 parser.add_argument("--laion_root", default="laion_dataset", help="Root folder of LAION dataset")
 parser.add_argument("--num_images", type=int, default=5000, help="Number of images to evaluate")
 parser.add_argument("--teacher_model", default="/media/external20/amirhossein_tighkhorshid/diffusion_distillation/ddpo-pytorch-main/ddpo-pytorch-main/output/distill_clip/teacher_model", help="Teacher model directory")
-parser.add_argument("--student_model", default=None,
-                    help="Student as a FULL diffusers directory. Mutually exclusive with --student_lora.")
-parser.add_argument("--student_lora", default=None,
-                    help="Student as a LoRA adapter directory (e.g. <run>/best_model), loaded onto "
-                         "--student_base. Takes precedence over --student_model.")
+
+parser.add_argument("--run_dir", default=None, help="A training run directory.")
+parser.add_argument("--checkpoint", default=None,
+                    help="Folder name inside --run_dir to evaluate: best_adapter, "
+                         "adapter_epoch_15, student_model, ... Its kind is detected from its "
+                         "contents.")
+parser.add_argument("--student", default=None,
+                    help="Full path to the checkpoint folder, instead of --run_dir/--checkpoint.")
+parser.add_argument("--student_model", default=None, help="Legacy alias for --student.")
+parser.add_argument("--student_lora", default=None, help="Legacy alias for --student.")
+parser.add_argument("--list_checkpoints", action="store_true",
+                    help="List the evaluatable folders in --run_dir with their kind, then exit.")
+
 parser.add_argument("--student_base", default=None,
-                    help="Base pipeline the adapter was trained on. Defaults to --teacher_model, "
-                         "which is right only if config.pretrained.model == config.student.model.")
+                    help="Base pipeline an adapter was trained on. Falls back to adapter_info.json, "
+                         "then to --teacher_model.")
 parser.add_argument("--lora_scale", type=float, default=1.0,
                     help="Adapter strength at inference. 1.0 is how it was trained; anything else "
                          "is a different model and must be reported as such.")
@@ -106,62 +112,174 @@ parser.add_argument("--gen_bs", type=int, default=24, help="Batch size for image
 parser.add_argument("--skip_teacher", action="store_true", help="Skip teacher generation and evaluation (run it once, then reuse)")
 parser.add_argument("--cache_dir", default="/tmp", help="Where to cache real-image / text CLIP features")
 parser.add_argument("--force", action="store_true",
-                    help="Recompute metrics even if a results file for this exact protocol already "
-                         "exists. Without it, an already-evaluated (model, dataset, split, "
-                         "num_images, steps) combination is loaded from disk instead of rerun.")
+                    help="Recompute metrics even if a results file for this exact protocol already exists.")
 parser.add_argument("--prdc_k", type=int, default=5, help="k for PRDC nearest-neighbour radii")
 parser.add_argument("--prdc_samples", type=int, default=5000,
                     help="PRDC builds n x n distance matrices; subsample to this many images.")
 parser.add_argument("--out_dir", default=None,
-                    help="Where metrics land. Defaults to the student root being evaluated.")
+                    help="Where metrics land. Defaults to the checkpoint folder being evaluated.")
 parser.add_argument("--image_dir", default=None,
                     help="Override where generated student images are written. Defaults to a "
-                         "subfolder of the student root.")
+                         "subfolder of the checkpoint folder.")
+parser.add_argument("--tag", default=None,
+                    help="Extra string appended to the protocol tag, for evaluations that differ "
+                         "in something this script does not otherwise record.")
 
 args = parser.parse_args()
 
-if not args.student_lora and not args.student_model:
-    parser.error("one of --student_model or --student_lora is required")
-
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# --------------------
-# Which student, and how to build it
+# --------------------------------------------------------------------------------------------
+# Checkpoint detection
 #
-# A "spec" is everything needed to instantiate one pipeline. The teacher is always a full
-# directory; the student is full or adapter. Everything downstream (image folders, results
-# paths, protocol tags) keys off spec["root"], so the two modes never write into each other's
-# files -- a LoRA run and a full run of the same experiment can coexist.
-# --------------------
+# A checkpoint folder is identified by what it CONTAINS, not by what it is called, because the
+# naming has changed across training scripts (student_model, best_model, best_adapter,
+# adapter_epoch_N) while the two on-disk layouts have not:
+#
+#   full pipeline   model_index.json + unet/ vae/ text_encoder/ ...  (pipeline.save_pretrained)
+#   LoRA adapter    adapter_info.json + pytorch_lora_weights.bin     (unet.save_attn_procs)
+# --------------------------------------------------------------------------------------------
+
+ADAPTER_INFO = "adapter_info.json"
+
+
+def adapter_weight_files(path):
+    """Top-level weight files. A full save has none: its tensors live in unet/, vae/, etc."""
+    return sorted(glob.glob(os.path.join(path, "*.safetensors")) +
+                  glob.glob(os.path.join(path, "*.bin")))
+
+
+def classify_checkpoint(path):
+    """-> 'full' | 'adapter' | 'none'"""
+    if not os.path.isdir(path):
+        return "none"
+    if os.path.exists(os.path.join(path, "model_index.json")):
+        return "full"
+    if os.path.exists(os.path.join(path, ADAPTER_INFO)) or adapter_weight_files(path):
+        return "adapter"
+    return "none"
+
+
+def read_adapter_info(path):
+    p = os.path.join(path, ADAPTER_INFO)
+    if not os.path.exists(p):
+        return {}
+    try:
+        with open(p) as f:
+            info = json.load(f)
+        return info if isinstance(info, dict) else {}
+    except Exception as e:
+        print(f"[model] could not read {p}: {e}")
+        return {}
+
+
+def base_from_adapter_info(info):
+    """Pull a base-model path out of adapter_info.json, under whichever key it used."""
+    for key in ("base_model", "student_model", "pretrained_model", "base", "model",
+                "base_model_path", "student_base"):
+        v = info.get(key)
+        if isinstance(v, str) and v:
+            return v, key
+    return None, None
+
+
+def list_checkpoints(run_dir):
+    rows = []
+    for name in sorted(os.listdir(run_dir)):
+        p = os.path.join(run_dir, name)
+        if not os.path.isdir(p):
+            continue
+        kind = classify_checkpoint(p)
+        if kind != "none":
+            rows.append((name, kind, read_adapter_info(p) if kind == "adapter" else {}))
+    return rows
+
+
+if args.list_checkpoints:
+    if not args.run_dir:
+        parser.error("--list_checkpoints needs --run_dir")
+    rows = list_checkpoints(args.run_dir)
+    if not rows:
+        print(f"no evaluatable checkpoint folders in {args.run_dir}")
+        sys.exit(1)
+    print(f"{'folder':<28} {'kind':<9} adapter_info")
+    print("-" * 90)
+    for name, kind, info in rows:
+        extra = ", ".join(f"{k}={v}" for k, v in list(info.items())[:4]) if info else ""
+        print(f"{name:<28} {kind:<9} {extra}")
+    sys.exit(0)
+
+# ---- resolve which folder to evaluate -------------------------------------------------------
+
+_requested, _hint = None, None
+if args.checkpoint:
+    if not args.run_dir:
+        parser.error("--checkpoint needs --run_dir")
+    _requested = os.path.join(args.run_dir, args.checkpoint)
+elif args.student:
+    _requested = args.student
+elif args.student_lora:
+    _requested, _hint = args.student_lora, "adapter"
+elif args.student_model:
+    _requested, _hint = args.student_model, "full"
+else:
+    parser.error("give --run_dir with --checkpoint, or --student, or one of the legacy "
+                 "--student_model / --student_lora")
+
+STUDENT_PATH = os.path.abspath(_requested.rstrip("/"))
+CHECKPOINT_NAME = os.path.basename(STUDENT_PATH)
+KIND = classify_checkpoint(STUDENT_PATH)
+
+if KIND == "none":
+    print(f"[model] {STUDENT_PATH} is neither a full pipeline nor a LoRA adapter.")
+    if os.path.isdir(STUDENT_PATH):
+        entries = sorted(os.listdir(STUDENT_PATH))[:20]
+        print(f"        it contains: {entries if entries else '(empty)'}")
+        print("        expected model_index.json (full save), or adapter_info.json / "
+              "pytorch_lora_weights.bin (adapter).")
+    else:
+        print("        the path does not exist.")
+    parent = os.path.dirname(STUDENT_PATH)
+    if os.path.isdir(parent):
+        rows = list_checkpoints(parent)
+        if rows:
+            print(f"        available in {parent}: " +
+                  ", ".join(f"{n} ({k})" for n, k, _ in rows))
+    sys.exit(1)
+
+if _hint and _hint != KIND:
+    passed_as = "--student_lora" if _hint == "adapter" else "--student_model"
+    print(f"[model] note: passed as {passed_as}, but {CHECKPOINT_NAME}/ is a {KIND} save. "
+          f"Going with what is on disk.")
+
+ADAPTER_INFO_DATA = read_adapter_info(STUDENT_PATH) if KIND == "adapter" else {}
+
+if KIND == "adapter":
+    base, src = args.student_base, "--student_base"
+    if not base:
+        base, key = base_from_adapter_info(ADAPTER_INFO_DATA)
+        src = f"{ADAPTER_INFO} [{key}]" if base else None
+    if not base:
+        base, src = args.teacher_model, "--teacher_model (fallback)"
+    STUDENT_SPEC = {"mode": "adapter", "base": base, "lora": STUDENT_PATH, "root": STUDENT_PATH}
+    BASE_SOURCE = src
+else:
+    STUDENT_SPEC = {"mode": "full", "base": STUDENT_PATH, "lora": None, "root": STUDENT_PATH}
+    BASE_SOURCE = None
 
 TEACHER_MODEL = args.teacher_model
-
-if args.student_lora:
-    STUDENT_SPEC = {
-        "mode": "lora",
-        "base": args.student_base or args.teacher_model,
-        "lora": os.path.abspath(args.student_lora),
-        "root": os.path.abspath(args.student_lora),
-    }
-    if args.student_base is None:
-        print("[model] --student_base not given; using the teacher snapshot as the adapter's base. "
-              "Correct only if config.pretrained.model == config.student.model.")
-    if args.student_model:
-        print("[model] --student_model ignored because --student_lora was given.")
-else:
-    STUDENT_SPEC = {
-        "mode": "full",
-        "base": os.path.abspath(args.student_model),
-        "lora": None,
-        "root": os.path.abspath(args.student_model),
-    }
-
 TEACHER_SPEC = {"mode": "full", "base": TEACHER_MODEL, "lora": None, "root": TEACHER_MODEL}
 
-print(f"[model] student mode : {STUDENT_SPEC['mode']}")
-print(f"[model] student base : {STUDENT_SPEC['base']}")
-if STUDENT_SPEC["lora"]:
-    print(f"[model] adapter      : {STUDENT_SPEC['lora']}  (scale {args.lora_scale})")
+print(f"[model] checkpoint : {CHECKPOINT_NAME}  ({STUDENT_PATH})")
+print(f"[model] kind       : {KIND}")
+if KIND == "adapter":
+    print(f"[model] base       : {STUDENT_SPEC['base']}   <- {BASE_SOURCE}")
+    print(f"[model] lora_scale : {args.lora_scale}")
+    if ADAPTER_INFO_DATA:
+        print(f"[model] adapter_info: {ADAPTER_INFO_DATA}")
+    if BASE_SOURCE.startswith("--teacher_model"):
+        print("[model] the base fell back to the teacher snapshot -- correct only while "
+              "config.pretrained.model == config.student.model.")
 
 TEACHER_DIR = os.path.join(TEACHER_MODEL, "evaluation_images_teacher5000_" + args.dataset)
 STUDENT_DIR = args.image_dir or os.path.join(
@@ -191,8 +309,8 @@ def _rescue_lora_from_full_save(pipe, model_dir):
     """Re-attach LoRA tensors that a full save wrote but from_pretrained dropped.
 
     save_attn_procs and pipeline.save_pretrained produce the SAME key names for these tensors
-    (`...attn1.processor.to_q_lora.down.weight`), so the recovered sub-dictionary can be handed
-    straight to load_attn_procs. Returns the number of tensors restored.
+    (`...attn1.processor.to_q_lora.down.weight`), so the recovered sub-dictionary can go straight
+    to load_attn_procs. Returns the number of tensors restored.
     """
     sd = _read_unet_state_dict(model_dir)
     if not sd:
@@ -201,10 +319,31 @@ def _rescue_lora_from_full_save(pipe, model_dir):
     if not lora_sd:
         return 0
     print(f"[model] !! {len(lora_sd)} LoRA tensors found inside {model_dir}/unet that "
-          f"from_pretrained would have discarded. Re-attaching them. Metrics computed WITHOUT "
-          f"this fix were the base model, not the student.")
+          f"from_pretrained would have discarded. Re-attaching them. Any metric computed from "
+          f"this directory WITHOUT this fix was the base model, not the student.")
     pipe.unet.load_attn_procs(lora_sd)
     return len(lora_sd)
+
+
+def _load_adapter(pipe, path):
+    """load_attn_procs, naming the weight file explicitly if it cannot be inferred."""
+    try:
+        pipe.unet.load_attn_procs(path)
+    except Exception as first:
+        files = adapter_weight_files(path)
+        if not files:
+            raise RuntimeError(f"no adapter weight file in {path}") from first
+        weight_name = os.path.basename(files[0])
+        print(f"[model] load_attn_procs('{path}') failed ({type(first).__name__}); "
+              f"retrying with weight_name={weight_name}")
+        pipe.unet.load_attn_procs(path, weight_name=weight_name)
+
+    n = sum(1 for name, _ in pipe.unet.named_parameters() if "_lora." in name)
+    if n == 0:
+        raise RuntimeError(
+            f"{path} loaded without attaching any LoRA parameters -- the file is probably not an "
+            f"attn-procs checkpoint. Refusing to evaluate the base model by accident.")
+    print(f"[model] adapter attached: {n} LoRA tensors")
 
 
 def build_pipeline(spec):
@@ -212,22 +351,18 @@ def build_pipeline(spec):
         spec["base"], torch_dtype=torch.float16, safety_checker=None, requires_safety_checker=False
     )
 
-    if spec["mode"] == "lora":
-        pipe.unet.load_attn_procs(spec["lora"])
-        # load_attn_procs builds the adapter in fp32; leaving it mixed with an fp16 UNet raises
-        # a dtype error on the first attention call.
+    if spec["mode"] == "adapter":
+        _load_adapter(pipe, spec["lora"])
+        # load_attn_procs builds the adapter in fp32; leaving it mixed with an fp16 UNet raises a
+        # dtype error on the first attention call.
         pipe.unet.to(dtype=torch.float16)
-        n = sum(1 for n_, _ in pipe.unet.named_parameters() if "_lora." in n_)
-        if n == 0:
-            raise RuntimeError(f"No LoRA parameters present after loading {spec['lora']}")
-        print(f"[model] adapter loaded: {n} LoRA tensors")
     else:
         if _rescue_lora_from_full_save(pipe, spec["base"]):
             pipe.unet.to(dtype=torch.float16)
 
     if args.scheduler == "ddim":
         pipe.scheduler = DDIMScheduler.from_config(pipe.scheduler.config)
-    print(f"[model] scheduler: {type(pipe.scheduler).__name__}")
+    print(f"[model] scheduler  : {type(pipe.scheduler).__name__}")
 
     pipe = pipe.to(DEVICE)
     pipe.set_progress_bar_config(disable=True)
@@ -238,21 +373,26 @@ def build_pipeline(spec):
 # --------------------
 # Results IO
 #
-# Every evaluation writes three things next to the model being evaluated:
-#   metrics_<model>_<protocol>.json  one file per (model, protocol) -- the protocol is in the
-#                                    filename, so evaluating two checkpoints or two splits no
-#                                    longer overwrites one with the other.
+# Every evaluation writes three things next to the checkpoint being evaluated:
+#   metrics_<model>_<protocol>.json  one file per (model, protocol); the protocol is in the
+#                                    filename, so two checkpoints or two splits never overwrite
+#                                    one another.
 #   eval_log.jsonl                   append-only, one line per evaluation.
 #   eval_results.txt                 human-readable, appended.
-# The per-protocol JSON is also what makes --force meaningful: without it, a rerun is skipped.
+# The per-protocol JSON is what makes --force meaningful: without it, a rerun is skipped.
+#
+# The checkpoint name is part of the tag for every folder EXCEPT student_model, whose tag is left
+# as it was so metrics computed by earlier versions of this script still match and are not
+# needlessly recomputed.
 # --------------------
 
 def protocol_tag(model_name, num_steps):
-    """Identity of an evaluation: same tag => same numbers, so it can be skipped on a rerun."""
     tag = (f"{model_name.lower()}_{args.dataset}_{args.split}_n{args.num_images}"
            f"_steps{num_steps}")
-    if model_name.lower() == "student" and STUDENT_SPEC["mode"] == "lora":
-        tag += "_lora"
+    if model_name.lower() == "student" and CHECKPOINT_NAME != "student_model":
+        tag += f"_{CHECKPOINT_NAME}"
+    if args.tag:
+        tag += f"_{args.tag}"
     return tag
 
 
@@ -289,10 +429,13 @@ def save_results(out_dir, model_name, num_steps, results):
         "prdc_k": args.prdc_k,
         "prdc_samples": args.prdc_samples,
         "teacher_model": args.teacher_model,
-        "student_mode": STUDENT_SPEC["mode"],
+        "checkpoint": CHECKPOINT_NAME,
+        "checkpoint_path": STUDENT_PATH,
+        "checkpoint_kind": KIND,
         "student_base": STUDENT_SPEC["base"],
-        "student_lora": STUDENT_SPEC["lora"],
-        "lora_scale": args.lora_scale if STUDENT_SPEC["mode"] == "lora" else None,
+        "base_source": BASE_SOURCE,
+        "lora_scale": args.lora_scale if KIND == "adapter" else None,
+        "adapter_info": ADAPTER_INFO_DATA or None,
         "timestamp": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     })
 
@@ -305,7 +448,7 @@ def save_results(out_dir, model_name, num_steps, results):
 
     with open(os.path.join(out_dir, "eval_results.txt"), "a") as f:
         f.write(f"\n=== {results['timestamp']} | {model_name} | {args.dataset}/{args.split} "
-                f"| n={args.num_images} | {num_steps} steps | {results['student_mode']} ===\n")
+                f"| n={args.num_images} | {num_steps} steps | {CHECKPOINT_NAME} ({KIND}) ===\n")
         for k, v in results.items():
             f.write(f"  {k}: {v:.6f}\n" if isinstance(v, float) else f"  {k}: {v}\n")
 
@@ -375,7 +518,7 @@ def generate_images(spec, prompts, out_dir, num_steps, gen_bs=args.gen_bs):
     pipe = build_pipeline(spec)
 
     extra = {}
-    if spec["mode"] == "lora" and args.lora_scale != 1.0:
+    if spec["mode"] == "adapter" and args.lora_scale != 1.0:
         extra["cross_attention_kwargs"] = {"scale": args.lora_scale}
 
     with torch.inference_mode():
