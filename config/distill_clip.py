@@ -20,7 +20,7 @@ def get_config():
     config.run_name = ""
     config.seed = 24
     config.logdir = "logs"
-    config.num_epochs = 20
+    config.num_epochs = 9
     config.save_freq = 5             # epochs between accelerator.save_state() checkpoints
     config.num_checkpoint_limit = 5
     config.mixed_precision = "no"
@@ -58,7 +58,7 @@ def get_config():
     sample.num_steps = 50            # teacher denoising steps
     sample.eta = 1.0
     sample.guidance_scale = 5.0
-    sample.batch_size = 4            # per-GPU rollout batch size
+    sample.batch_size = 8            # per-GPU rollout batch size
     # Number of rollout batches to gather before each optimizer step. This
     # directly determines Accelerate's gradient_accumulation_steps together
     # with `student.num_steps` - see scripts/train_ppo_coco.py for the exact
@@ -125,11 +125,12 @@ def get_config():
     config.eval = ml_collections.ConfigDict()
     config.eval.seed = 12345
     config.eval.prompts = [
-        "A crystal-clear glass bowl overflowing with ripe oranges on a rustic wooden table",
         "A fluffy tabby cat mid-step, looking at the camera with curious eyes",
-        "A futuristic city skyline at night with neon lights and flying cars",
         "A warm log cabin in a snowy pine forest at twilight",
-        "A colorful wildflower plain under a bright sky",
+        "A golden retriever puppy sitting on a green lawn, tilting its head with bright eyes",
+        "A cozy stone cottage with glowing windows beside a misty lake at dawn",
+        "A small red fox curled up in autumn leaves, gazing softly at the camera",
+        "A wooden lakeside cabin under a starry night sky with smoke rising from the chimney",
     ]
     config.eval.freq = 1  # run + save eval images every N epochs
 

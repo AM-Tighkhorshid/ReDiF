@@ -66,7 +66,7 @@ def parse_args():
                    help="EDM pickle (local path or URL). ImageNet-64 checkpoint is class-conditional only.")
     p.add_argument("--ckpt_dir", type=str, default="./checkpoints",
                    help="Where the teacher pickle is downloaded to if --teacher_pkl is a URL.")
-    p.add_argument("--edm_repo", type=str, default=None,
+    p.add_argument("--edm_repo", type=str, default="../../edm",
                    help="Path to a local clone of https://github.com/NVlabs/edm. Required unless the repo "
                         "is already on PYTHONPATH: the checkpoint is a torch_utils.persistence pickle and "
                         "cannot be unpickled without it.")
@@ -1316,6 +1316,101 @@ def save_training_curves(run_dir, hist, reward_label, best_epoch, band="std"):
             plt.close(fig)
 
 
+class ComputeMeter:
+    """Peak VRAM and GPU-hours, logged every epoch by BOTH training scripts (the baselines import
+    this class through `T`), so the compute columns of the paper table come from identical code.
+
+    Fields written to log.jsonl / checkpoints / summary.json
+      peak_vram_gb            max torch.cuda.max_memory_allocated() within this epoch (tensors)
+      peak_vram_reserved_gb   same for max_memory_reserved(): what the caching allocator actually
+                              held, i.e. closer to what nvidia-smi shows -- quote this one if the
+                              claim is "fits on a X GB card"
+      peak_vram_gb_run /      running maxima over the whole run
+      peak_vram_reserved_gb_run
+      epoch_min               wall time of this epoch's training + held-out eval
+      epoch_train_min         wall time of the training part only (rollout/loss/updates)
+      gpu_hours               cumulative wall time x num_gpus of everything inside the epoch loop,
+                              including sample grids and checkpoint writes (these are added one
+                              epoch late, because they happen after the log line is written)
+      gpu_hours_train         cumulative epoch_train_min x num_gpus -- the fair training-cost number,
+                              since the held-out eval and checkpoint I/O are not part of the method
+    Model loading and the one-off teacher cache are NOT timed (the teacher cache is charged in
+    PFLOPs instead). Both scripts run on ONE device, so num_gpus = 1.
+    CUDA kernels are asynchronous, so every timestamp is taken after torch.cuda.synchronize().
+    """
+
+    def __init__(self, device, num_gpus=1, resume_from=None):
+        self.cuda = torch.cuda.is_available() and str(device).startswith("cuda")
+        self.num_gpus = num_gpus
+        self.gpu_name = torch.cuda.get_device_name(torch.device(device)) if self.cuda else "cpu"
+        self.total_sec = self.train_sec = 0.0
+        self.peak_alloc_run = self.peak_resv_run = 0.0
+        if resume_from:  # keep the totals cumulative across --resume_from
+            self.total_sec = 3600.0 * float(resume_from.get("gpu_hours") or 0) / num_gpus
+            self.train_sec = 3600.0 * float(resume_from.get("gpu_hours_train") or 0) / num_gpus
+            self.peak_alloc_run = float(resume_from.get("peak_vram_gb_run") or 0)
+            self.peak_resv_run = float(resume_from.get("peak_vram_reserved_gb_run") or 0)
+        self._t0 = self._t_train = self._t_end = None
+
+    def _now(self):
+        if self.cuda:
+            torch.cuda.synchronize()
+        return time.time()
+
+    def _flush_tail(self, t):
+        if self._t_end is not None:  # grids / checkpoints written after the previous log line
+            self.total_sec += t - self._t_end
+            self._t_end = None
+
+    def epoch_start(self):
+        if self.cuda:
+            torch.cuda.reset_peak_memory_stats()
+        self._t0 = self._now()
+        self._flush_tail(self._t0)
+        self._t_train = None
+
+    def train_end(self):
+        """Call once the optimisation part of the epoch is done (before eval / logging)."""
+        self._t_train = self._now()
+
+    def epoch_end(self):
+        """Returns this epoch's fields; call right before writing the log line."""
+        t = self._now()
+        t_train = self._t_train if self._t_train is not None else t
+        ep_sec, tr_sec = t - self._t0, t_train - self._t0
+        self.total_sec += ep_sec
+        self.train_sec += tr_sec
+        alloc = torch.cuda.max_memory_allocated() / 1e9 if self.cuda else 0.0
+        resv = torch.cuda.max_memory_reserved() / 1e9 if self.cuda else 0.0
+        self.peak_alloc_run = max(self.peak_alloc_run, alloc)
+        self.peak_resv_run = max(self.peak_resv_run, resv)
+        self._t_end = t
+        return {"peak_vram_gb": alloc, "peak_vram_reserved_gb": resv,
+                **self.totals(), "epoch_min": ep_sec / 60, "epoch_train_min": tr_sec / 60}
+
+    def finish(self):
+        self._flush_tail(self._now())
+        return self.totals()
+
+    def totals(self):
+        return {"peak_vram_gb_run": self.peak_alloc_run,
+                "peak_vram_reserved_gb_run": self.peak_resv_run,
+                "gpu_hours": self.total_sec * self.num_gpus / 3600,
+                "gpu_hours_train": self.train_sec * self.num_gpus / 3600,
+                "num_gpus": self.num_gpus, "gpu_name": self.gpu_name}
+
+
+def save_ckpt_cost(ckpt_path, epochs_done, method, num_steps, log):
+    """Per-checkpoint compute record: <checkpoint>.cost.json (see ComputeMeter for the fields)."""
+    keys = ("pflops", "gpu_hours", "gpu_hours_train", "peak_vram_gb", "peak_vram_reserved_gb",
+            "peak_vram_gb_run", "peak_vram_reserved_gb_run", "num_gpus", "gpu_name",
+            "epoch_min", "epoch_train_min", "nfe_cum", "eval_reward", "reward_mean")
+    rec = {"checkpoint": os.path.basename(ckpt_path), "method": method, "num_steps": num_steps,
+           "epochs_done": epochs_done, **{k: log.get(k) for k in keys if k in log}}
+    with open(os.path.splitext(ckpt_path)[0] + ".cost.json", "w") as f:
+        json.dump(rec, f, indent=2)
+
+
 def unique_run_dir(base, enabled=True):
     """Return `base`, or `base_run2`, `base_run3`, ... if it already holds a previous run.
 
@@ -1406,8 +1501,10 @@ def train_student(args, num_steps, base_net, pool, teacher_images, reward_fn, de
                                   weight_decay=args.weight_decay, eps=args.adam_eps)
 
     start_epoch = 0
+    resume_meta = None
     if args.resume_from:
         ck = torch.load(args.resume_from, map_location="cpu")
+        resume_meta = {k: v for k, v in ck.items() if k not in ("model", "optimizer")}
         student.load_state_dict(ck["model"])
         if "optimizer" in ck:
             optimizer.load_state_dict(ck["optimizer"])
@@ -1418,6 +1515,7 @@ def train_student(args, num_steps, base_net, pool, teacher_images, reward_fn, de
     best_epoch = None
     history = defaultdict(list)
     periodic_ckpts = []
+    meter = ComputeMeter(device, resume_from=resume_meta)
 
     sigmas = karras_sigmas(num_steps + 1, args.sigma_min, args.sigma_max, args.rho,
                            device, end_at_sigma_min=True)
@@ -1457,6 +1555,7 @@ def train_student(args, num_steps, base_net, pool, teacher_images, reward_fn, de
 
     global_step = 0
     for epoch in range(start_epoch, args.num_epochs):
+        meter.epoch_start()
         # =========================================================================== ROLLOUT ===
         student.eval()
         buffers, epoch_rewards, epoch_parts = [], [], defaultdict(list)
@@ -1693,6 +1792,7 @@ def train_student(args, num_steps, base_net, pool, teacher_images, reward_fn, de
                         stats["grad_norm"].append(float(gn))
                         global_step += 1
 
+        meter.train_end()
         # ================================================================ DETERMINISTIC EVAL ===
         eval_metrics = {}
         if eval_idx is not None:
@@ -1747,6 +1847,11 @@ def train_student(args, num_steps, base_net, pool, teacher_images, reward_fn, de
             **{k: float(np.mean(v)) for k, v in stats.items() if len(v)},
             **eval_metrics,
         }
+        if budget.enabled:
+            log["pflops"] = budget.total_flops() / 1e15
+        # Peak VRAM / GPU-hours for this epoch (the sample grid + checkpoint writes below are added
+        # to gpu_hours at the start of the next epoch, or by meter.finish() after the last one).
+        log.update(meter.epoch_end())
         print(json.dumps(log), flush=True)
         with open(os.path.join(run_dir, "log.jsonl"), "a") as f:
             f.write(json.dumps(log) + "\n")
@@ -1788,7 +1893,8 @@ def train_student(args, num_steps, base_net, pool, teacher_images, reward_fn, de
                 "lora_rank": args.lora_rank, "lora_alpha": args.lora_alpha,
                 "lora_targets": args.lora_targets,
                 "reward_mean": log["reward_mean"], "eval_reward": log.get("eval_reward"),
-                "param_drift": log.get("param_drift"), "args": vars(args)}
+                "param_drift": log.get("param_drift"), "pflops": log.get("pflops"),
+                **meter.totals(), "args": vars(args)}
         # best.pt is for evaluation, so it carries weights only: the AdamW state is 2x the model
         # size (~2.4 GB here) and is useless without resuming the exact same run. last.pt keeps it
         # so --resume_from still works.
@@ -1823,9 +1929,16 @@ def train_student(args, num_steps, base_net, pool, teacher_images, reward_fn, de
             with open(os.path.join(run_dir, "flops.json"), "w") as f:
                 json.dump(budget.summary(epoch), f, indent=2)
 
-        if args.save_every and (epoch % args.save_every == 0):
-            ckpt = os.path.join(run_dir, f"student_ep{epoch:04d}.pt")
-            torch.save(payload, ckpt)
+        # Named by COMPLETED epochs (ep0020 ... ep0200 for --save_every 20 --num_epochs 200), the
+        # same convention as train_baselines_imagenet_edm.py, so the FID curves line up. Weights
+        # only; last.pt keeps the optimizer for --resume_from.
+        done = epoch + 1
+        if args.save_every and (done % args.save_every == 0):
+            ckpt = os.path.join(run_dir, f"student_ep{done:04d}.pt")
+            torch.save({**best_payload, "epochs_done": done, "method": "redif"}, ckpt)
+            # 1 KB companion file with this snapshot's compute cost, so it can be read without
+            # loading the 1.2 GB checkpoint. Identical format to the baselines script.
+            save_ckpt_cost(ckpt, done, "redif", num_steps, log)
             periodic_ckpts.append(ckpt)
             while len(periodic_ckpts) > args.num_checkpoint_limit:
                 old = periodic_ckpts.pop(0)
@@ -1841,6 +1954,19 @@ def train_student(args, num_steps, base_net, pool, teacher_images, reward_fn, de
         print(f"[flops] total {budget.total_flops() / 1e15:.3f} PFLOPs "
               f"({budget.nfe:.0f} student NFE-images); breakdown: "
               + ", ".join(f"{k}={v:.3g} img-fwd" for k, v in budget.calls.items()))
+    comp = meter.finish()
+    summary = {"method": "redif", "num_steps": num_steps, "best_eval_reward": best_reward,
+               "best_epoch": best_epoch,
+               "pflops": budget.total_flops() / 1e15 if budget.enabled else None,
+               "wall_min": comp["gpu_hours"] * 60 / comp["num_gpus"],
+               "peak_vram_gb": comp["peak_vram_gb_run"], **comp,
+               "run_dir": os.path.abspath(run_dir)}
+    with open(os.path.join(run_dir, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=2)
+    print(f"[compute] peak VRAM {comp['peak_vram_gb_run']:.2f} GB allocated / "
+          f"{comp['peak_vram_reserved_gb_run']:.2f} GB reserved | "
+          f"{comp['gpu_hours_train']:.2f} GPU-h training, {comp['gpu_hours']:.2f} GPU-h total "
+          f"({comp['gpu_name']})")
     print(f"[done] steps={num_steps}, best reward {best_reward:.4f} -> {run_dir}/best.pt")
 
 

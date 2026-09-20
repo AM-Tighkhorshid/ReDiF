@@ -485,17 +485,19 @@ def make_checkpoint_hooks(config, student_pipeline):
 def main(_):
     reward_configs = [
         ["clip"],
-        ["clip", "dino"]
-    ]
-
-    # ---- DRaFT control arm: run with --method draft, NOT with PPO ----------
-    # This pair is what turns "non-differentiable" from an adjective into a
-    # measurement. The first must refuse to start; the second must train.
-    draft_reward_configs = [
-        ["clip", "hue_band:0:60:1.0"],              # zero gradient -> probe rejects it
-        ["clip", "hue_band_soft:0:60:1.0"],         # differentiable -> moves
-        ["clip", "jpeg:1.0"],                       # zero gradient, and no soft version exists
-    ]
+        ["dino"],
+        ["perception"],
+        ["lpips"],
+        ["clip", "dino"],
+        ["clip", "lpips"],
+        ["clip", "perception"],
+        ["dino", "lpips"],
+        ["dino", "perception"],
+        ["perception", "lpips"],
+        ["clip", "dino", "perception"],
+        ["clip", "dino", "perception", "lpips"],
+        ["mse"],
+        ["kl"]]
     base_run_name = FLAGS.config.run_name or "ppo"
     for reward_types in reward_configs:
         config = FLAGS.config
@@ -546,7 +548,7 @@ def main(_):
               f"guidance_scale={config.sample.guidance_scale})")
 
         reward_tag = "_".join(reward_types)
-        outdir = f"SD_PREF_RESULTS/PPO_{reward_tag}_kl{config.train.kl_coef}"
+        outdir = f"SD_ablation2/PPO_{reward_tag}_kl{config.train.kl_coef}"
         outdir += "_coco" if FLAGS.prompt_source == "coco" else "_default"
         outdir += f"_batch_size_{config.sample.batch_size}"
         outdir += f"_lr_{config.train.learning_rate}"

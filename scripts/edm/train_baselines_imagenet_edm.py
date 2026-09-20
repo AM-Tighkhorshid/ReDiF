@@ -494,6 +494,8 @@ class BaselineRun:
         self.best, self.best_epoch, self.periodic = -float("inf"), None, []
         self.t0 = time.time()
         self.peak_vram_gb = 0.0
+        # Same meter as the ReDiF script, so peak VRAM / GPU-hours are measured identically.
+        self.meter = T.ComputeMeter(device)
         self.extra_meta = {}
 
         # Held-out pairs are excluded from training sampling; see `train_idx`.
@@ -555,8 +557,7 @@ class BaselineRun:
     # -- per-epoch bookkeeping ------------------------------------------------------------------
 
     def epoch_start(self):
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
+        self.meter.epoch_start()
         self._epoch_t0 = time.time()
 
     @torch.no_grad()
@@ -587,16 +588,18 @@ class BaselineRun:
 
     def log_epoch(self, epoch, student, optimizer, stats):
         a = self.args
-        vram = (torch.cuda.max_memory_allocated() / 1e9) if torch.cuda.is_available() else 0.0
-        self.peak_vram_gb = max(self.peak_vram_gb, vram)
+        # log_epoch is called right after the method's optimisation loop: everything before this
+        # line is training time, the held-out eval below is not.
+        self.meter.train_end()
         log = {"epoch": epoch, "method": a.method, "num_steps": self.num_steps,
                "pflops": self.pflops(), "wall_min": (time.time() - self.t0) / 60,
-               "epoch_min": (time.time() - getattr(self, "_epoch_t0", self.t0)) / 60,
-               "peak_vram_gb": vram, "peak_vram_gb_run": self.peak_vram_gb,
                "student_nfe_images": self.budget.nfe,
                **{k: float(np.mean(v)) if isinstance(v, list) else float(v)
                   for k, v in stats.items()}}
         log.update(self.eval_reward(student))
+        # Peak VRAM (allocated + reserved), epoch / cumulative GPU-hours -- see T.ComputeMeter.
+        log.update(self.meter.epoch_end())
+        self.peak_vram_gb = log["peak_vram_gb_run"]
         log["drift"] = (T.lora_drift(student.net if hasattr(student, "net") else student)
                         if a.lora_rank > 0 else None)
 
@@ -635,7 +638,8 @@ class BaselineRun:
                 "lora_targets": a.lora_targets, "method": a.method,
                 "reward_mean": log.get("eval_reward"), "eval_reward": log.get("eval_reward"),
                 "pflops": log["pflops"], "wall_min": log["wall_min"],
-                "peak_vram_gb": self.peak_vram_gb, "args": vars(a), **self.extra_meta}
+                **self.meter.totals(), "peak_vram_gb": self.peak_vram_gb,
+                "args": vars(a), **self.extra_meta}
         best_payload = {"model": state, **meta}
         payload = {**best_payload, "optimizer": optimizer.state_dict()}
         torch.save(payload, os.path.join(self.run_dir, "last.pt"))
@@ -657,9 +661,18 @@ class BaselineRun:
             with open(os.path.join(self.run_dir, "flops.json"), "w") as f:
                 json.dump(self.budget.summary(epoch), f, indent=2)
 
-        if a.save_every and (epoch % a.save_every == 0):
-            ck = os.path.join(self.run_dir, f"student_ep{epoch:04d}.pt")
-            torch.save(payload, ck)
+        # Periodic snapshots are named by the number of COMPLETED epochs: with --save_every 20 and
+        # --num_epochs 200 they are student_ep0020.pt ... student_ep0200.pt (epoch index 19 ... 199).
+        # The old `epoch % save_every == 0` rule saved epoch indices 0, 20, ..., 180 and so never
+        # kept the final model. Weights only (no AdamW state): these are for FID curves, and
+        # last.pt still carries the optimizer for --resume_from.
+        done = epoch + 1
+        if a.save_every and (done % a.save_every == 0):
+            ck = os.path.join(self.run_dir, f"student_ep{done:04d}.pt")
+            torch.save({**best_payload, "epochs_done": done}, ck)
+            # Same numbers as the checkpoint's own metadata, in a 1 KB file next to it, so the
+            # compute cost of a snapshot can be read without loading a 1.2 GB .pt.
+            save_ckpt_cost(ck, done, a.method, self.num_steps, log)
             self.periodic.append(ck)
             while len(self.periodic) > a.num_checkpoint_limit:
                 old = self.periodic.pop(0)
@@ -667,17 +680,33 @@ class BaselineRun:
                     os.remove(old)
 
     def finish(self):
+        comp = self.meter.finish()
         summary = {"method": self.args.method, "num_steps": self.num_steps,
                    "best_eval_reward": self.best, "best_epoch": self.best_epoch,
                    "pflops": self.pflops(), "wall_min": (time.time() - self.t0) / 60,
-                   "peak_vram_gb": self.peak_vram_gb, "run_dir": os.path.abspath(self.run_dir)}
+                   "peak_vram_gb": self.peak_vram_gb, **comp,
+                   "run_dir": os.path.abspath(self.run_dir)}
         with open(os.path.join(self.run_dir, "summary.json"), "w") as f:
             json.dump(summary, f, indent=2)
         if self.wandb_run is not None:
             self.wandb_run.finish()
         print(f"[done] {self.args.method} steps={self.num_steps}: best eval_reward {self.best:.4f}, "
               f"{summary['pflops']:.3f} PFLOPs, {summary['wall_min']:.1f} min, "
-              f"peak {summary['peak_vram_gb']:.1f} GB -> {self.run_dir}/best.pt")
+              f"peak {summary['peak_vram_gb']:.1f} GB allocated / "
+              f"{comp['peak_vram_reserved_gb_run']:.1f} GB reserved, "
+              f"{comp['gpu_hours_train']:.2f} GPU-h training ({comp['gpu_hours']:.2f} total) "
+              f"-> {self.run_dir}/best.pt")
+
+
+def save_ckpt_cost(ckpt_path, epochs_done, method, num_steps, log):
+    """Per-checkpoint compute record: <checkpoint>.cost.json (see T.ComputeMeter for the fields)."""
+    keys = ("pflops", "wall_min", "gpu_hours", "gpu_hours_train", "peak_vram_gb",
+            "peak_vram_reserved_gb", "peak_vram_gb_run", "peak_vram_reserved_gb_run",
+            "num_gpus", "gpu_name", "student_nfe_images", "eval_reward", "loss")
+    rec = {"checkpoint": os.path.basename(ckpt_path), "method": method, "num_steps": num_steps,
+           "epochs_done": epochs_done, **{k: log.get(k) for k in keys if k in log}}
+    with open(os.path.splitext(ckpt_path)[0] + ".cost.json", "w") as f:
+        json.dump(rec, f, indent=2)
 
 
 def make_optimizer(args, params, lr=None):
@@ -730,16 +759,22 @@ def run_progressive(args, num_steps, base_net, pool, teacher_images, reward_fn, 
     run.calibrate(student)
     optimizer = make_optimizer(args, trainable)
 
+    # Split --num_epochs over the stages; the remainder goes to the LAST stage so the total is
+    # exactly --num_epochs (200 // 3 stages would otherwise stop at 198 and never write ep0200).
     epochs_per_stage = max(1, args.num_epochs // len(stages))
+    stage_epochs = [epochs_per_stage] * len(stages)
+    stage_epochs[-1] += max(0, args.num_epochs - epochs_per_stage * len(stages))
     epoch, stop = 0, False
     for stage_i, (n_teacher, n_student) in enumerate(stages):
         if stop:
             break
+        run.extra_meta["pd_stage"] = stage_i
+        run.extra_meta["pd_stage_student_steps"] = n_student
         t_sigmas = T.karras_sigmas(n_teacher + 1, args.sigma_min, args.sigma_max, args.rho,
                                    device, end_at_sigma_min=True)
         print(f"[pd] stage {stage_i + 1}/{len(stages)}: {n_teacher} -> {n_student} steps")
 
-        for _ in range(epochs_per_stage):
+        for _ in range(stage_epochs[stage_i]):
             if run.over_budget():
                 stop = True
                 break
