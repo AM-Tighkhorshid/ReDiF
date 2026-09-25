@@ -1,23 +1,49 @@
-# ReDiF: Reinforced Distillation for Few-step Diffusion
+# ReDiF: Resource-Efficient Few-Step Diffusion Distillation via Reinforcement Learning
 
-Step distillation of diffusion models framed as **terminal-reward policy optimisation**. A
-few-step student is initialised from the teacher and fine-tuned with a PPO-style clipped
-surrogate, where the reward is the semantic agreement between the student's image and the
-teacher's image generated from the *same* initial noise and the *same* conditioning.
+Step distillation framed as **terminal-reward policy optimisation**. A few-step student is
+initialised from the teacher and fine-tuned with a PPO clipped surrogate, where the reward is the
+representation-space agreement between the student's image and the teacher's image produced from
+the *same* initial noise and the *same* conditioning. No intermediate state is ever given a
+target.
 
-The method is **data-free**: no paired dataset is required, only the teacher and a pool of
-(noise, condition) pairs.
+The method is **data-free**: no real images are used in training, only the teacher and a pool of
+(noise, condition) pairs. Real images enter once, to fix the training length from held-out FID,
+and at evaluation.
 
 Two branches are implemented and kept deliberately symmetric:
 
-| Branch | Teacher | Data | Student | Entry point |
+| Branch | Teacher | Conditioning | Student | Entry point |
 |---|---|---|---|---|
-| SD / COCO | Stable Diffusion v1.5, 50-step DDIM | COCO-2017 captions | 5-step DDIM | `scripts/train_ppo_coco.py` |
-| EDM / ImageNet | EDM ADM, 256-step Heun (511 NFE) | class-conditional ImageNet-64 | 4/8/16-step Euler | `scripts/train_ppo_imagenet_edm.py` |
+| EDM / ImageNet-64 | EDM ADM, 256-step Heun (511 NFE) | 1,000 (noise, class) pairs | 8-step Euler | `scripts/train_ppo_imagenet_edm.py` |
+| SD / COCO | Stable Diffusion v1.5, 50-step DDIM, CFG 5.0 | 160 COCO captions | 5-step DDIM | `scripts/train_ppo_coco.py` |
 
 Each branch ships a **direct reward-backpropagation** counterpart (DRaFT / AlignProp style, no
 RL) that is identical in every respect except the gradient estimator. That is the controlled
-ablation for "how much does the RL formulation actually contribute?".
+ablation for how much the RL formulation contributes; it is the "Direct backprop." row of the
+paper's Table 1.
+
+---
+
+## Results
+
+Single A100, 100 epochs on ImageNet-64 and 20 on COCO. Every baseline is retrained by us on the
+same teacher, sampler grid, student step count, conditioning pool and epoch budget, at the
+hyperparameters its own paper reports. Full tables and the cost model are in the paper.
+
+| Branch | Method | FID ↓ | Recall ↑ | Coverage ↑ | GPU-h |
+|---|---|---|---|---|---|
+| ImageNet-64, 256→8 | Teacher, 256 steps | 13.74 | 0.7103 | 0.7831 | — |
+| | Teacher, 8 steps | 35.04 | 0.4780 | 0.5326 | — |
+| | Consistency Distillation | 22.24 | 0.5387 | 0.6219 | 3.30 |
+| | **ReDiF (R₁ = CLIP)** | **18.84** | **0.6265** | **0.8223** | 3.67 |
+| | **ReDiF (R₂ = CLIP+DINOv3+PE+LPIPS)** | **18.60** | 0.6221 | 0.8022 | 3.84 |
+| COCO, 50→5 | Teacher, 50 steps | 24.59 | 0.2029 | 0.6832 | — |
+| | Teacher, 5 steps | 31.45 | 0.1762 | 0.5813 | — |
+| | **ReDiF (R₂)** | **26.36** | 0.1896 | **0.6812** | 0.58 |
+
+R₂ is the main reward; R₁ is the single-encoder reference and is the cheaper of the two to
+evaluate. ReDiF's Coverage on ImageNet-64 exceeds the 256-step teacher's. Added to the DMD2 loss
+rather than replacing it, the terminal reward lowers DMD2's FID from 25.67 to 21.32.
 
 ---
 
@@ -29,7 +55,7 @@ config/
 ddpo_pytorch/
   rewards.py                   reward registry (clip, dino, perception, lpips, mse, kl, ...)
   clip_distill.py              CLIP image-image distillation reward
-  stat_tracking.py             per-prompt advantage whitening
+  stat_tracking.py             advantage standardisation
   diffusers_patch/
     pipeline_with_logprob.py   DDIM sampling that also returns per-step log-probabilities
     ddim_with_logprob.py       the DDIM step, with log-prob of the transition
@@ -54,7 +80,7 @@ drift between arms. **Replace these files as a set, not individually.**
 ## Installation
 
 ```bash
-git clone https://github.com/AM-Tighkhorshid/ReDiF && cd ReDiF
+git clone <repo> && cd ReDiF
 pip install -r requirements.txt
 pip install fvcore            # exact FLOP accounting (optional but recommended)
 ```
@@ -72,27 +98,46 @@ on first use into `--ckpt_dir`.
 
 ---
 
-## Quick start
+## Reproducing the paper
+
+Hyperparameters below are the ones in the paper's implementation table. They follow the Stable
+Diffusion configuration of DDPO; nothing was searched.
+
+| | EDM / ImageNet-64 | SD v1.5 / COCO |
+|---|---|---|
+| Trainable parameters | LoRA rank / alpha 4 / 4, UNet attention (q,k,v,out) | same |
+| Learning rate | 3e-4 | 3e-4 |
+| PPO clip range ε | 1e-4 | 1e-4 |
+| Inner epochs per rollout | 4 | 4 |
+| Rollouts per iteration | 32 | 16 |
+| Effective batch (no accumulation) | 32 | 8 |
+| Epochs / total rollouts | 100 / 3,200 | 20 / 320 |
+| KL weight β | 0.02 | 0 |
+| Guidance (teacher / student) | — | 5.0 / 5.0 |
+| Conditioning pool | 1,000 (noise, class) pairs | 160 prompts |
 
 ### EDM / ImageNet-64
 
 ```bash
-# 1. Generate the teacher targets once. Deterministic Heun, so they depend only on
-#    (z_T, class) and can be cached and reused by every later run.
+# 1. Synthesise the teacher pool once. Deterministic Heun, so a sample depends only on
+#    (z_T, class); one pass over the pool serves every arm and every baseline.
 python scripts/train_ppo_imagenet_edm.py --edm_repo /path/to/edm \
-    --precompute_only --num_pairs 10000 --teacher_steps 256
+    --precompute_only --num_pairs 1000 --teacher_steps 256
 
-# 2. RL distillation into an 8-step student.
+# 2. RL distillation into an 8-step student, R2 reward.
 python scripts/train_ppo_imagenet_edm.py --edm_repo /path/to/edm \
-    --student_steps 8 --reward_fn clip+dino+perception \
-    --lora_rank 4 --lr 3e-4 --kl_coeff 0.02 \
-    --sample_batch_size 32 --num_batches_per_epoch 1 --num_epochs 100
+    --student_steps 8 --reward_fn clip+dino+perception+lpips \
+    --lora_rank 4 --lr 3e-4 --clip_range 1e-4 --kl_coeff 0.02 \
+    --sample_batch_size 32 --num_batches_per_epoch 1 --num_inner_epochs 4 \
+    --num_epochs 100
 
 # 3. Evaluate against real ImageNet-64.
 python scripts/eval_imagenet_edm.py --edm_repo /path/to/edm \
     --student_ckpt edm_logs/<run>/steps8/best.pt \
     --real_dir /path/to/imagenet_val_64 --num_real 10000
 ```
+
+Use `--reward_fn clip` for the R₁ configuration.
 
 ### Stable Diffusion / COCO
 
@@ -107,12 +152,21 @@ python scripts/evaluate.py --dataset coco --split val --num_images 5000 \
 
 ```bash
 python scripts/train_draft_imagenet_edm.py --edm_repo /path/to/edm \
-    --student_steps 8 --reward_fn clip+dino+perception \
+    --student_steps 8 --reward_fn clip+dino+perception+lpips \
     --lora_rank 4 --lr 3e-4 --kl_coeff 0 --num_epochs 100
 
 python scripts/train_draft_coco.py --config config/distill_clip.py \
     --prompt_source coco --backprop_steps 1
 ```
+
+The control arm differentiates through the sampling chain, so it cannot be memory-matched by
+default; its backward pass is truncated to the trailing sampler steps that fit in 80 GB, and that
+truncation is part of the comparison.
+
+### Step-count sweep
+
+`--student_steps {1,2,4,8,16}` reproduces the sweep behind the choice of 8. Very short horizons
+fail in diversity before they fail in FID; 16 does not converge within the epoch budget.
 
 ---
 
@@ -129,7 +183,8 @@ pi_theta(x_{t-1} | x_t, c) = N( mu_theta(x_t, t, c), sigma_t^2 I )
 
 `sigma_t` is set by `eta` (DDIM) or by the ancestral split `sigma_to^2 = sigma_down^2 +
 sigma_up^2` (EDM). `eta = 0` gives a deterministic sampler with a zero-variance policy and hence
-**no policy gradient at all**, so training requires `eta > 0` while deployment uses `eta = 0`.
+**no policy gradient at all**, so training requires `eta > 0` while deployment and all reported
+metrics use `eta = 0`.
 
 ### Reward
 
@@ -144,32 +199,48 @@ the same (noise, condition) pair:
 | `lpips` | negative LPIPS perceptual distance | yes |
 | `mse` | negative pixel MSE | yes |
 | `kl` | negative forward KL over intensity histograms | (trivially) |
+| `jpeg` | negative JPEG-encoded size (preference term) | **no** |
+| `sharpness` | counting-based edge-width score (preference term) | **no** |
 | `text_image` | CLIP alignment to the class name / caption (teacher-free) | via argmax: no |
 | `aesthetic` | LAION aesthetic score (uint8 input) | **no** |
 
-Terms are combined with `--reward_fn clip+dino` and optionally weighted with `--reward_weights`.
-They live on very different scales (cosine ~0.8, `-MSE` ~-0.01, `-LPIPS` ~-0.5), so an unweighted
-sum lets one term dominate; per-term values are logged separately so this is visible.
+The two paper configurations are `--reward_fn clip` (R₁) and
+`--reward_fn clip+dino+perception+lpips` (R₂, equal weights). Terms are combined with `+` and
+optionally weighted with `--reward_weights`. They live on very different scales (cosine ~0.8,
+`-MSE` ~-0.01, `-LPIPS` ~-0.5), so an unweighted sum lets one term dominate; per-term values are
+logged separately so this is visible.
 
-The last two rows are the point of the RL formulation: a direct-backprop method cannot use them
-at all.
+The non-differentiable rows are the point of the RL formulation: a direct-backprop method
+receives an exactly zero gradient from them. `jpeg` and `sharpness` are the preference terms of
+the paper's preference experiment, added as `R + gamma * R_pref` with nothing else changed.
 
 ### Advantage baseline
 
-`A = R - b`. Three options, selected by `--group_size` / `--stat_key`:
+The paper's runs use **batch standardisation** (DDPO-style), which is the default:
 
-* **group-relative (GRPO-style, `--group_size k>1`)** — draw `n/k` distinct conditions and roll
-  each out `k` times with different exploration noise. Every member of a group faces the same
-  target, so the within-group spread is caused only by the policy. Lowest variance, no warm-up.
-* **per-key running mean (DDPO-style, `--group_size 1`)** — a buffer per condition. Requires the
-  same condition to recur often; with a large prompt or pair pool the buffer never fills and the
-  code falls back to whole-batch statistics.
-* **whole-batch** — the fallback.
+```
+A_hat = clip( (R - mean_B) / (std_B + eps), -A_max, A_max ),   A_max = 5
+```
 
-`--adv_normalize` controls the scaling. `group_std` (the plain GRPO recipe) rescales every group
-to unit variance including degenerate ones where all rollouts scored within 1e-4 of each other,
-turning noise into full-strength gradient; `global_std` (default) divides by the epoch-wide std
-instead so uninformative groups stay small.
+Rollouts are **not** grouped by conditioning and no group-relative advantage is used. Since the
+batch mixes conditionings, a group-relative baseline would remove the difficulty of the batch
+rather than of one conditioning, and what makes a shared baseline reasonable here is that every
+rollout is scored against its own teacher reference.
+
+A group-relative option (`--group_size k>1`) and a per-key running mean are implemented and
+selectable, but no reported number uses them. If you enable `--group_size k>1`, note that
+`--adv_normalize group_std` rescales every group to unit variance including degenerate ones where
+all rollouts scored within 1e-4 of each other, turning noise into full-strength gradient;
+`global_std` divides by the epoch-wide std instead so uninformative groups stay small.
+
+### Why LoRA
+
+Beyond memory. The alignment of a score-function gradient with the true gradient scales like
+`sqrt(n_samples / n_params)`; with ~10^2 samples per epoch and 3x10^8 parameters that ratio is
+~10^-3, i.e. essentially noise, and Adam takes a step of size `lr` regardless. Shrinking the
+trainable set raises the signal-to-noise ratio, and zero-initialised `B` makes the adapter an
+implicit trust region. Empirically the LoRA student's FID is unchanged across clip ranges while a
+full-parameter student's moves by more than seven FID points between the same two settings.
 
 ---
 
@@ -183,15 +254,22 @@ converged and one that never moved look similar. Every run therefore logs the fo
 |---|---|
 | `ratio_t0` | Importance ratio at the **first** minibatch of the **first** inner epoch, before any optimizer step. Must be `1.000000`. Anything else means the recomputed log-prob comes from a different network than the rollout used. The epoch-mean `ratio` cannot show this, since it mixes in genuine post-update drift. |
 | `lora_drift` / `param_drift` | Relative weight change since init. Distinguishes "converged" from "never left the initialisation" — the reward curve cannot. |
-| `within_group_std` | Spread of reward *within* a group. If it is ~0, the exploration noise produces no measurable reward difference and there is nothing to learn; raise `--eta`. |
-| `eval_reward` | Deterministic (`eta=0`) reward on held-out pairs. Training reward is measured under exploration noise and is far too noisy to select checkpoints on. `best.pt` is selected on this. |
+| `reward_std` | Spread of reward across the batch. If it is ~0, the exploration noise produces no measurable reward difference and there is nothing to learn; raise `--eta`. |
+| `eval_reward` | Deterministic (`eta=0`) reward on held-out pairs. Training reward is measured under exploration noise and is far too noisy to select checkpoints on. |
 | `clipfrac` | Fraction of samples outside the clip range. Exactly 0 means the clipped surrogate is inert and the update is plain REINFORCE. |
-| `opt_steps` | Optimizer steps per epoch. Easy to be off by 10x without noticing. |
+| `opt_steps` | Optimizer steps per epoch. Easy to be off by 10x without noticing. The paper's ImageNet runs take 400 (100 iterations x 4 inner epochs). |
 | `nfe_cum`, `pflops_cum` | Cumulative compute (see below). |
 | `unique_pairs` | Distinct conditions seen this epoch. |
 
 `reward_curve.pdf`, `loss_curve.pdf` and `drift_curve.pdf` are rewritten every epoch, so a killed
 run still leaves usable figures.
+
+**The training reward is not a stopping signal.** It keeps rising after sample quality has
+plateaued; past the fixed budget, samples acquire artefacts the reward does not penalise. The
+training length is fixed once per branch from held-out FID and then held constant. On the SD
+branch the semantic rewards peak between epochs 12 and 17 of a 20-epoch run and over-optimise
+after that; a smaller search space delays the onset, which is why ImageNet-64 tolerates a longer
+budget.
 
 ---
 
@@ -212,10 +290,15 @@ Conventions, stated because they are where papers silently disagree:
 * Reward encoders and the VAE decoder are counted separately — not part of anyone's NFE budget,
   but not free either.
 
-Two things the numbers make obvious. In the EDM branch the one-off teacher cache
-(`num_pairs x (2 x teacher_steps - 1)`) dominates the total, so report the marginal RL cost
-separately. In the SD branch the teacher's 50-step CFG rollout is repeated **every epoch** rather
-than cached, and is the single largest term.
+The teacher pool dominates the total on both branches (`num_pairs x (2 x teacher_steps - 1)` on
+EDM), so the marginal cost of an objective is the more informative quantity and is reported
+separately. Training without real images is what makes the pool necessary: a consistency or
+progressive target starts from a point on the teacher's trajectory, and with no dataset the only
+way to obtain one is to run the teacher.
+
+> **Check before quoting a number.** The SD branch as shipped re-runs the teacher's 50-step CFG
+> rollout per epoch rather than reading a stored pool. If you report SD-branch FLOPs, state which
+> of the two you ran; the two accountings differ by the epoch count.
 
 ---
 
@@ -239,7 +322,7 @@ Re-evaluating an already-measured (checkpoint, dataset, split, n, steps) combina
 disk; `--force` recomputes. Each record carries the full protocol so a number is interpretable
 months later.
 
-**The teacher cache is protected.** If an existing cache belongs to a different pool
+**The teacher pool is protected.** If an existing pool belongs to a different set
 (`pool_seed`, `num_pairs`), the new one is written to a suffixed filename rather than replacing
 hours of teacher sampling. `--overwrite_cache 1` forces.
 
@@ -252,13 +335,19 @@ python scripts/eval_imagenet_edm.py --student_ckpt <ckpt> --edm_repo <edm> \
     --real_dir <imagenet_val_64> --num_real 10000
 ```
 
+The paper's protocol is 10,000 generated samples against 10,000 real ImageNet-64 validation
+images, and 5,000 MS-COCO validation prompts on the SD branch, with `eta = 0` and identical seeds
+across compared methods. Absolute FID under this protocol is higher than published numbers
+measured with 50k samples, so values are comparable only within one table.
+
 Reports:
 
 * **FID** for the student *and* the teacher against the same reference, plus **`FID_gap`**. The
   gap isolates what distillation cost, as opposed to what the teacher is worth.
 * **PRDC** (precision / recall / density / coverage) on DINOv3 features. FID alone hides mode
   collapse, which is the failure mode RL fine-tuning is most prone to. If reward rises while
-  recall falls, that is reward hacking, not progress.
+  recall falls, that is reward hacking, not progress. Recall and Coverage are treated as primary
+  alongside FID for this reason.
 * **`class_acc`** — top-1 agreement of a pretrained classifier with the conditioning label
   (EDM branch).
 * **`paired_*`** — the training reward terms, measured on the evaluation set.
@@ -305,24 +394,19 @@ converges toward the posterior mean, which is blurry and structurally unstable a
 gradient. On latent models the VAE decoder hides most of this, so inspect the latent-space effect
 rather than the decoded image.
 
-**LoRA is not only a memory optimisation here.** The alignment of a score-function gradient with
-the true gradient scales like `sqrt(n_samples / n_params)`. With ~10^2 samples per epoch and
-3x10^8 parameters that ratio is ~10^-3, i.e. essentially noise — and Adam takes a step of size
-`lr` regardless, so the weights random-walk away from a good initialisation. Shrinking the
-trainable set is the cheapest way to raise the signal-to-noise ratio, and zero-initialised `B`
-makes it an implicit trust region as well.
-
 **`latent_kl` in the SD branch contributes no gradient.** It is computed inside the no-grad
-rollout, so `kl_coef` scales a constant. `kl0.0` and `kl1.0` runs are the same experiment. The
-DRaFT arm computes it with a gradient, so set `kl_coef = 0` there to match.
+rollout, so `kl_coef` scales a constant. `kl0.0` and `kl1.0` runs are the same experiment. This
+is why the reported SD runs use `beta = 0`. The DRaFT arm computes it with a gradient, so set
+`kl_coef = 0` there to match.
 
-**Guidance consistency of the importance ratio.** The SD rollout samples with classifier-free
-guidance, but the PPO update recomputed log-probs from the conditional branch alone. That is not
-a constant offset: the ratio then sits systematically below 1, which under the clipped surrogate
-zeroes the gradient for negative-advantage samples while keeping it for positive ones — an
-implicit positive-advantage filter, i.e. reward-weighted regression rather than PPO. Both
-variants are selectable via `config.train.cfg` and reported as an ablation; `ratio_t0` measures
-the discrepancy directly.
+**Guidance consistency of the importance ratio.** The PPO ratio assumes actions are drawn from
+the distribution whose log-density the update evaluates. The SD rollout samples with
+classifier-free guidance; if the update recomputes log-probs from the conditional branch alone the
+ratio sits systematically below 1, which under the clipped surrogate zeroes the gradient for
+negative-advantage samples while keeping it for positive ones — reward-weighted regression rather
+than PPO. The reported runs use the guided composition in **both** rollout and update
+(`config.train.cfg = True`), which doubles the network evaluations per transition. Both variants
+are selectable and `ratio_t0` measures the discrepancy directly.
 
 **The SD reward is computed on washed-out pixels.** `pipeline_with_logprob` applies
 `clamp(0,1)` to the VAE output and then hands it to `image_processor.postprocess`, which
@@ -336,11 +420,13 @@ comparable; removing the `clamp(0,1)` line fixes both at once.
 ## Citation
 
 ```bibtex
-@inproceedings{redif2026,
-  title     = {ReDiF: Reinforced Distillation for Few-step Diffusion},
-  author    = {Tighkhorshid, Amirhossein and others},
+@inproceedings{redif2027,
+  title     = {ReDiF: Resource-Efficient Few-Step Diffusion Distillation via
+               Reinforcement Learning},
+  author    = {Anonymous},
   booktitle = {International Conference on Learning Representations (ICLR)},
-  year      = {2026}
+  year      = {2027},
+  note      = {Under review}
 }
 ```
 
