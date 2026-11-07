@@ -20,7 +20,7 @@ def get_config():
     config.run_name = ""
     config.seed = 24
     config.logdir = "logs"
-    config.num_epochs = 9
+    config.num_epochs = 20
     config.save_freq = 5             # epochs between accelerator.save_state() checkpoints
     config.num_checkpoint_limit = 5
     config.mixed_precision = "no"
@@ -131,6 +131,11 @@ def get_config():
         "A cozy stone cottage with glowing windows beside a misty lake at dawn",
         "A small red fox curled up in autumn leaves, gazing softly at the camera",
         "A wooden lakeside cabin under a starry night sky with smoke rising from the chimney",
+        "A crystal-clear glass bowl overflowing with ripe oranges on a rustic wooden table",
+        "A fluffy tabby cat mid-step, looking at the camera with curious eyes",
+        "A futuristic city skyline at night with neon lights and flying cars",
+        "A warm log cabin in a snowy pine forest at twilight",
+        "A colorful wildflower plain under a bright sky",
     ]
     config.eval.freq = 1  # run + save eval images every N epochs
 
