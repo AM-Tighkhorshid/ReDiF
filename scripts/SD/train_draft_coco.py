@@ -44,8 +44,7 @@ mitigations, all on by default:
 
 Usage (matched against a PPO run)
 ---------------------------------
-  python train_draft_coco.py --config config/distill_clip.py \\
-      --prompt_source coco --backprop_steps 1
+  python scripts/SD/train_draft_coco.py --config config/distill_clip.py --prompt_source coco --backprop_steps 1
 """
 
 import contextlib
@@ -375,20 +374,20 @@ def decode_to_images(pipeline, latents, grad=True, match_pipeline=True):
 
 def main(_):
     reward_configs = [
-        ["clip"],
-        ["dino"],
-        ["perception"],
-        ["lpips"],
-        ["clip", "dino"],
-        ["clip", "lpips"],
-        ["clip", "perception"],
-        ["dino", "lpips"],
-        ["dino", "perception"],
-        ["perception", "lpips"],
-        ["clip", "dino", "perception"],
-        ["clip", "dino", "perception", "lpips"],
-        ["mse"],
-        ["kl"]
+        # ["clip"],
+        # ["dino"],
+        # ["perception"],
+        ["lpips"]
+        # ["clip", "dino"],
+        # ["clip", "lpips"],
+        # ["clip", "perception"],
+        # ["dino", "lpips"],
+        # ["dino", "perception"],
+        # ["perception", "lpips"],
+        # ["clip", "dino", "perception"],
+        # ["clip", "dino", "perception", "lpips"],
+        # ["mse"],
+        # ["kl"]
     ]
     base_run_name = FLAGS.config.run_name or "draft"
 
