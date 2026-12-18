@@ -125,6 +125,12 @@ def get_config():
     config.eval = ml_collections.ConfigDict()
     config.eval.seed = 12345
     config.eval.prompts = [
+        "A fluffy tabby cat mid-step, looking at the camera with curious eyes",
+        "A warm log cabin in a snowy pine forest at twilight",
+        "A golden retriever puppy sitting on a green lawn, tilting its head with bright eyes",
+        "A cozy stone cottage with glowing windows beside a misty lake at dawn",
+        "A small red fox curled up in autumn leaves, gazing softly at the camera",
+        "A wooden lakeside cabin under a starry night sky with smoke rising from the chimney",
         "A crystal-clear glass bowl overflowing with ripe oranges on a rustic wooden table",
         "A fluffy tabby cat mid-step, looking at the camera with curious eyes",
         "A futuristic city skyline at night with neon lights and flying cars",
@@ -132,5 +138,7 @@ def get_config():
         "A colorful wildflower plain under a bright sky",
     ]
     config.eval.freq = 1  # run + save eval images every N epochs
+
+    config.train.cfg = False
 
     return config

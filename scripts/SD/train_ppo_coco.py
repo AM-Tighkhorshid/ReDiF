@@ -172,6 +172,119 @@ logger = get_logger(__name__)
 # Utilities
 # ---------------------------------------------------------------------------
 
+class FlopBudget:
+    """Training-compute accounting. Ported from the EDM branch so both branches of the paper
+    report compute in the same units.
+
+    Per-forward cost is measured ONCE at startup with fvcore; the training loop only increments
+    integer counters, so there is no measurable effect on throughput. Conventions (stated because
+    they are where papers silently disagree):
+
+      * FLOPs = 2 x MACs.
+      * A backward pass is charged 2x the forward (standard approximation, not measured).
+      * Counts are per IMAGE, so the numbers do not change with batch size.
+      * NFE counts UNet calls only. With classifier-free guidance every sampler step is TWO UNet
+        calls (conditional + unconditional), and that factor is applied here -- an "NFE" reported
+        without saying whether CFG is included is off by 2x.
+      * The VAE decoder and the text encoder are tracked separately: they are not part of anyone's
+        NFE budget but they are not free either.
+    """
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.per_forward = {}
+        self.calls = defaultdict(float)
+        self.nfe = 0.0
+
+    @staticmethod
+    def _measure(module, args=(), kwargs=None):
+        try:
+            from fvcore.nn import FlopCountAnalysis
+            fca = FlopCountAnalysis(module, args if kwargs is None else (args, kwargs))
+            fca.unsupported_ops_warnings(False)
+            fca.uncalled_modules_warnings(False)
+            return 2.0 * float(fca.total())
+        except Exception:
+            pass
+        try:
+            with torch.profiler.profile(with_flops=True) as prof:
+                module(*args, **(kwargs or {}))
+            return float(sum(e.flops for e in prof.key_averages()))
+        except Exception as e:
+            print(f"[flops] could not measure ({e}); install fvcore for FLOP accounting")
+            return 0.0
+
+    def calibrate(self, name, module, args=(), kwargs=None):
+        if not self.enabled or name in self.per_forward:
+            return self.per_forward.get(name, 0.0)
+        with torch.no_grad():
+            self.per_forward[name] = self._measure(module, args, kwargs)
+        print(f"[flops] {name}: {self.per_forward[name] / 1e9:.2f} GFLOPs per image-forward")
+        return self.per_forward[name]
+
+    def add(self, name, n_image_forwards, backward=False, is_nfe=False):
+        if not self.enabled:
+            return
+        self.calls[name] += n_image_forwards * (3.0 if backward else 1.0)
+        if is_nfe:
+            self.nfe += n_image_forwards
+
+    def _per(self):
+        """Cost per image-forward for each counter name.
+
+        Counters that run the SAME network under a different name are aliased onto its measured
+        cost -- without this, `unet_teacher` (the single largest term in this branch, a 50-step
+        CFG rollout every epoch) would silently contribute zero PFLOPs because nothing calibrated
+        a module by that name.
+        """
+        per = dict(self.per_forward)
+        per["reward"] = sum(v for k, v in self.per_forward.items() if k.startswith("reward_"))
+        for alias in ("unet_teacher", "unet_eval"):
+            per.setdefault(alias, per.get("unet", 0.0))
+        return per
+
+    def total_flops(self):
+        per = self._per()
+        return sum(per.get(k, 0.0) * v for k, v in self.calls.items())
+
+    def summary(self, epoch=None):
+        per = self._per()
+        return {
+            "epoch": epoch,
+            "total_pflops": self.total_flops() / 1e15,
+            "student_nfe_images": self.nfe,
+            "gflops_per_image_forward": {k: v / 1e9 for k, v in sorted(self.per_forward.items())},
+            "image_forwards": {k: v for k, v in sorted(self.calls.items())},
+            "pflops_by_component": {k: per.get(k, 0.0) * v / 1e15
+                                    for k, v in sorted(self.calls.items())},
+            "notes": ("FLOPs = 2 x MACs; backward charged at 2x forward; counts are per image. "
+                      "'unet' NFE includes the classifier-free-guidance factor of 2 for the "
+                      "rollout (cond + uncond). The teacher's 50-step rollout is repeated every "
+                      "epoch here (unlike the EDM branch, where targets are cached), so it is a "
+                      "recurring rather than a one-off cost -- see 'unet_teacher'. "
+                      "'reward' call counts are exact but uncalibrated in this branch (the SD "
+                      "reward_fn does not expose its encoder modules), so it contributes 0 PFLOPs "
+                      "here; the UNet and VAE numbers are complete."),
+        }
+
+
+def unique_run_dir(base, enabled=True):
+    """Return `base`, or `base_run2`, `base_run3`, ... if it already holds a previous run.
+
+    Without this, re-running the same reward/kl/lr configuration reuses the same directory:
+    `training_stats.txt` is opened in APPEND mode so a second run interleaves its epochs into the
+    first one's file (and since the epoch counter restarts at 0, the merged file cannot be split
+    afterwards), while `student_model/` and the curves are silently overwritten. An empty
+    directory is reused, since nothing can be lost.
+    """
+    if not enabled or not os.path.isdir(base) or not os.listdir(base):
+        return base
+    i = 2
+    while os.path.exists(f"{base}_run{i}"):
+        i += 1
+    return f"{base}_run{i}"
+
+
 def save_side_by_side(student_images, teacher_images, epoch, outdir):
     os.makedirs(outdir, exist_ok=True)
     student_dir = os.path.join(outdir, "student_only")
@@ -405,19 +518,53 @@ def main(_):
                     config.resume_from, sorted(checkpoints, key=lambda x: int(x.split("_")[-1]))[-1]
                 )
 
+        # ------------------------------------------------------------------ #
+        # config.train.cfg: whether the PPO update reproduces the rollout's
+        # classifier-free guidance. This flag existed in the config but was
+        # never read; the update always used the conditional branch alone.
+        #
+        # cfg=False is NOT equivalent to a bug-free run with a different
+        # constant. Because the recomputed mean differs from the one that
+        # generated the action, log(new) - log(old) picks up a term
+        # -||mu_old - mu_new||^2 / (2 sigma^2), which is negative in
+        # expectation, so `ratio` sits systematically BELOW 1. Under the
+        # clipped surrogate that has an asymmetric effect: samples with a
+        # positive advantage still take the unclipped branch and contribute a
+        # (weakened) gradient, while samples with a negative advantage land on
+        # the clamped branch and contribute exactly zero. The update is then
+        # closer to reward-weighted regression / filtered behaviour cloning --
+        # biased, but much lower variance, which is why it trains at all in
+        # this small-batch regime.
+        #
+        # cfg=True is the mathematically correct PPO. It costs 2x the UNet
+        # forwards in the update and admits negative-advantage samples, so
+        # expect higher variance. Run both; `ratio_t0` in the log tells you
+        # how large the discrepancy was in the cfg=False arm.
+        # ------------------------------------------------------------------ #
+        do_cfg_in_update = bool(getattr(config.train, "cfg", False)) and \
+            config.sample.guidance_scale > 1.0
+        print(f"[cfg] PPO update reproduces classifier-free guidance: {do_cfg_in_update} "
+              f"(config.train.cfg={getattr(config.train, 'cfg', None)}, "
+              f"guidance_scale={config.sample.guidance_scale})")
+
         reward_tag = "_".join(reward_types)
-        outdir = f"Results_KL/PPO_{reward_tag}_kl{config.train.kl_coef}"
+        outdir = f"SD_ablation2/PPO_{reward_tag}_kl{config.train.kl_coef}"
         outdir += "_coco" if FLAGS.prompt_source == "coco" else "_default"
         outdir += f"_batch_size_{config.sample.batch_size}"
         outdir += f"_lr_{config.train.learning_rate}"
         outdir += f"_epsilon_{config.train.clip_range}"
+        outdir += "_cfgupd" if do_cfg_in_update else "_nocfgupd"
+        # A second run of the same configuration gets its own directory instead of appending
+        # into the first one's training_stats.txt and overwriting its student_model/.
+        outdir = unique_run_dir(outdir, enabled=not config.resume_from)
         stats_dir = outdir
         stats_file = os.path.join(stats_dir, "training_stats.txt")
+        jsonl_file = os.path.join(stats_dir, "log.jsonl")   # machine-readable twin of stats_file
+        print(f"[run] writing to {os.path.abspath(outdir)}")
         all_losses, all_rewards, all_rewards_std = [], [], []
 
         # Number of student timesteps trained on per inner epoch.
         num_train_timesteps = int(config.student.num_steps * config.train.timestep_fraction)
-
         # ------------------------------------------------------------------ #
         # Accelerator
         #
@@ -629,6 +776,25 @@ def main(_):
             "by train.batch_size."
         )
 
+        # ------------------------------------------------------------------ #
+        # Compute accounting. Calibrated once here; the loop only counts calls.
+        # ------------------------------------------------------------------ #
+        budget = FlopBudget(enabled=bool(getattr(config, "count_flops", 1)))
+        if budget.enabled and accelerator.is_main_process:
+            try:
+                u = student_pipeline.unet
+                lat_dim = u.config.sample_size
+                probe_lat = torch.zeros(1, u.config.in_channels, lat_dim, lat_dim,
+                                        device=accelerator.device, dtype=next(u.parameters()).dtype)
+                probe_t = torch.zeros(1, device=accelerator.device, dtype=torch.long)
+                probe_emb = torch.zeros(1, student_pipeline.tokenizer.model_max_length,
+                                        u.config.cross_attention_dim,
+                                        device=accelerator.device, dtype=probe_lat.dtype)
+                budget.calibrate("unet", u, (probe_lat, probe_t, probe_emb))
+                budget.calibrate("vae_decode", student_pipeline.vae.decode, (probe_lat,))
+            except Exception as e:
+                print(f"[flops] calibration skipped ({e})")
+
         global_step = 0
 
         # Best-reward tracking for checkpoint #10: this is the ONLY new piece
@@ -664,6 +830,22 @@ def main(_):
                         max_length=student_pipeline.tokenizer.model_max_length,
                     ).input_ids.to(accelerator.device)
                     prompt_embeds = student_pipeline.text_encoder(prompt_ids)[0]
+
+                    # Unconditional ("") embeddings, needed only to REPRODUCE the rollout's
+                    # classifier-free guidance inside the PPO update (config.train.cfg). The
+                    # pipeline builds its own copy internally; this one is stored in the buffer so
+                    # the update can reconstruct the exact same noise prediction.
+                    if do_cfg_in_update:
+                        uncond_ids = student_pipeline.tokenizer(
+                            [""] * len(prompts),
+                            return_tensors="pt",
+                            padding="max_length",
+                            truncation=True,
+                            max_length=student_pipeline.tokenizer.model_max_length,
+                        ).input_ids.to(accelerator.device)
+                        uncond_embeds = student_pipeline.text_encoder(uncond_ids)[0]
+                    else:
+                        uncond_embeds = None
 
                     # One generator per (epoch, minibatch, rank): deterministic
                     # given the run seed, but different across ranks/epochs so
@@ -713,6 +895,22 @@ def main(_):
                     )
                     student_final_latent = student_latents_all[-1]
 
+                    # --- compute accounting for this rollout batch ---------------------
+                    # guidance_scale > 1 means the pipeline runs cond+uncond per step: 2 UNet
+                    # calls per sampler step per image. The VAE decodes once per image, per model.
+                    B = config.sample.batch_size
+                    cfg_mult = 2 if config.sample.guidance_scale > 1.0 else 1
+                    budget.add("unet_teacher", B * config.sample.num_steps * cfg_mult)
+                    budget.add("unet", B * config.student.num_steps * cfg_mult, is_nfe=True)
+                    budget.add("vae_decode", 2 * B)
+
+                    # Reward encoders: one encoding of the student image and one of the teacher
+                    # image per sample. Counted, but NOT calibrated in this branch -- reward_fn is
+                    # imported from ddpo_pytorch and does not expose its encoder modules, so
+                    # `image_forwards["reward"]` is exact while its PFLOPs contribution is 0.
+                    # The EDM branch calibrates these; see flops.json "notes".
+                    budget.add("reward", 2 * B)
+
                     rewards_raw, reward_details = reward_fn(student_images, teacher_images, prompts)
                     for k, v in reward_details.items():
                         reward_details_accum[k].extend(v)
@@ -722,6 +920,7 @@ def main(_):
                         {
                             "prompts": prompts,
                             "prompt_embeds": prompt_embeds,
+                            "uncond_embeds": uncond_embeds,
                             "latents": latents,
                             "old_log_probs": old_log_probs,
                             "timesteps": timesteps,
@@ -795,7 +994,21 @@ def main(_):
 
                         with accelerator.accumulate(unet):
                             with autocast():
-                                noise_pred = unet(lat_j, t_j, batch["prompt_embeds"]).sample
+                                if do_cfg_in_update:
+                                    # Reproduce the rollout's noise prediction exactly. The rollout
+                                    # ran with guidance_scale > 1, so the action was generated from
+                                    # eps_uncond + gs * (eps_cond - eps_uncond). Recomputing the
+                                    # log-prob from eps_cond alone compares two DIFFERENT functions,
+                                    # so the importance ratio is not 1 even before any update.
+                                    emb = torch.cat([batch["uncond_embeds"],
+                                                     batch["prompt_embeds"]])
+                                    pred = unet(torch.cat([lat_j] * 2),
+                                                torch.cat([t_j] * 2), emb).sample
+                                    pred_uncond, pred_text = pred.chunk(2)
+                                    noise_pred = pred_uncond + config.sample.guidance_scale * (
+                                        pred_text - pred_uncond)
+                                else:
+                                    noise_pred = unet(lat_j, t_j, batch["prompt_embeds"]).sample
                                 _, new_log_prob = ddim_step_with_logprob(
                                     student_pipeline.scheduler,
                                     noise_pred,
@@ -822,6 +1035,19 @@ def main(_):
 
                             if global_step == 0:
                                 _assert_gradients_flowed(unet, logger, accelerator)
+
+                        # One UNet forward + backward per (sample, timestep) in the update --
+                        # doubled when the update reproduces classifier-free guidance.
+                        budget.add("unet", lat_j.shape[0] * (2 if do_cfg_in_update else 1),
+                                   backward=True)
+
+                        if inner_epoch == 0 and i == 0 and j_idx == 0:
+                            # Before ANY optimizer step of this epoch the policy is still exactly
+                            # the one that produced the actions, so this must be 1.0 to ~1e-6.
+                            # Anything else means the recomputed log-prob comes from a different
+                            # network than the rollout used. The epoch-mean `clipfrac`/`approx_kl`
+                            # cannot show this, because they mix in genuine post-update drift.
+                            epoch_info["ratio_t0"].append(ratio.mean().detach())
 
                         epoch_info["policy_loss"].append(policy_loss.detach())
                         epoch_info["approx_kl"].append(0.5 * torch.mean((new_log_prob - old_lp_j) ** 2).detach())
@@ -874,9 +1100,25 @@ def main(_):
                     "clipfrac": torch.stack(epoch_info["clipfrac"]).mean().item(),
                     "epoch": epoch,
                 }
+                log_dict["cfg_in_update"] = bool(do_cfg_in_update)
+                if epoch_info["ratio_t0"]:
+                    log_dict["ratio_t0"] = float(torch.stack(epoch_info["ratio_t0"]).mean().item())
+                if budget.enabled:
+                    log_dict["nfe_cum"] = budget.nfe
+                    log_dict["pflops_cum"] = budget.total_flops() / 1e15
                 for k, v in reward_details_accum.items():
                     log_dict[f"reward/{k}"] = float(np.mean(v))
                 accelerator.log(log_dict, step=epoch)
+
+                # Machine-readable twin of training_stats.txt, same format as the EDM branch's
+                # log.jsonl so one parser reads both.
+                with open(jsonl_file, "a") as f:
+                    f.write(json.dumps(log_dict) + "\n")
+
+                if budget.enabled:
+                    # Rewritten every epoch, so a killed run still leaves its compute accounting.
+                    with open(os.path.join(stats_dir, "flops.json"), "w") as f:
+                        json.dump(budget.summary(epoch), f, indent=2)
 
             # ---------------------------------------------------------------- #
             # Bug fix #10 - save the BEST-reward student checkpoint, not the
@@ -959,6 +1201,12 @@ def main(_):
                 f"[best-ckpt] Training finished. Best reward = {best_reward:+.4f} "
                 f"(epoch {best_reward_epoch}). Student weights saved at {student_model_dir}"
             )
+            if budget.enabled:
+                logger.info(
+                    f"[flops] total {budget.total_flops() / 1e15:.3f} PFLOPs "
+                    f"({budget.nfe:.0f} student NFE-images); breakdown: "
+                    + ", ".join(f"{k}={v:.3g} img-fwd" for k, v in budget.calls.items())
+                )
 
             # ---------------------------------------------------------------- #
             # Publication-style plotting (paper-ready figures)
