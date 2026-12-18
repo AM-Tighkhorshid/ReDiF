@@ -127,6 +127,13 @@ def parse_args():
     p.add_argument("--teacher_steps", type=int, default=256)
     p.add_argument("--skip_teacher", action="store_true",
                    help="Reuse a previously written teacher sample cache.")
+    p.add_argument("--teacher_eval_cache", type=str, default=None,
+                   help="With --source fresh: where the held-out teacher images are stored. Point every "
+                        "run at the same file so the 50k teacher set is generated once, not once per "
+                        "checkpoint. Default: <out_dir>/eval_teacher_n<N>_seed<S>.pt.")
+    p.add_argument("--fid_only", action="store_true",
+                   help="Only compute student FID against the real set. Skips teacher sampling, "
+                        "FID_teacher, paired metrics, PRDC and class accuracy.")
 
     # ---- generated-sample cache -------------------------------------------------------------
     p.add_argument("--sample_cache", type=str, default=None,
@@ -585,8 +592,11 @@ def main():
     # ---- evaluation set ---------------------------------------------------------------------
     latents, classes, teacher_u8, split = build_eval_set(args, net)
     n_eval = len(latents)
-    if teacher_u8 is None:
-        fresh_cache = os.path.join(out_dir, f"eval_teacher_n{n_eval}_seed{args.eval_seed}.pt")
+    if args.fid_only and args.ref != "real":
+        raise ValueError("--fid_only needs --ref real (there is no teacher reference without sampling it).")
+    if teacher_u8 is None and not args.fid_only:
+        fresh_cache = args.teacher_eval_cache or os.path.join(
+            out_dir, f"eval_teacher_n{n_eval}_seed{args.eval_seed}.pt")
         if args.skip_teacher and os.path.exists(fresh_cache):
             teacher_u8 = torch.load(fresh_cache, map_location="cpu")["teacher"]
             print(f"[gen] reusing {fresh_cache}")
@@ -690,7 +700,7 @@ def main():
     results["FID_student"] = compute_fid(ref_u8, student_u8, device, args.fid_batch)
     results["num_real"] = len(ref_u8)
 
-    if args.ref == "real":
+    if args.ref == "real" and not args.fid_only:
         results["real_dir"] = args.real_dir
         print("[metric] FID teacher vs real ...")
         results["FID_teacher"] = compute_fid(ref_u8, teacher_u8, device, args.fid_batch)
@@ -699,13 +709,18 @@ def main():
         print(f"[metric] student {results['FID_student']:.3f} | teacher "
               f"{results['FID_teacher']:.3f} | gap {results['FID_gap']:.3f}")
 
+    elif args.ref == "real":
+        results["real_dir"] = args.real_dir
+
     # ---- paired reward terms ------------------------------------------------------------------
-    print("[metric] paired student-vs-teacher terms ...")
-    bank = T.RewardBank(args, device)
-    results.update(paired_metrics(bank, student_u8, teacher_u8, classes))
+    bank = None
+    if not args.fid_only:
+        print("[metric] paired student-vs-teacher terms ...")
+        bank = T.RewardBank(args, device)
+        results.update(paired_metrics(bank, student_u8, teacher_u8, classes))
 
     # ---- PRDC -------------------------------------------------------------------------------
-    if "dino" in bank.terms:
+    if bank is not None and "dino" in bank.terms:
         k = min(args.prdc_samples, n_eval)
         print(f"[metric] PRDC on {k} DINOv3 features ...")
         f_ref = dino_features(bank, ref_u8[:k], device)
@@ -713,7 +728,7 @@ def main():
         results.update(compute_prdc(f_ref, f_gen, args.prdc_k))
 
     # ---- class consistency --------------------------------------------------------------------
-    if args.classifier:
+    if args.classifier and not args.fid_only:
         print(f"[metric] class consistency with {args.classifier} ...")
         results["class_acc_student"] = class_accuracy(args.classifier, student_u8, classes, device)
         results["class_acc_teacher"] = class_accuracy(args.classifier, teacher_u8, classes, device)
@@ -731,7 +746,7 @@ def main():
 
     path = os.path.join(
         out_dir, f"metrics_{ckpt_stem}_steps{num_steps}_eta{args.student_eta:g}"
-                 f"_n{n_eval}_{args.ref}_{split}.json")
+                 f"_n{n_eval}_{args.ref}_{split}{'_fidonly' if args.fid_only else ''}.json")
     with open(path, "w") as f:
         json.dump(results, f, indent=2)
 

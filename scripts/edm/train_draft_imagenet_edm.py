@@ -157,7 +157,7 @@ def parse_args():
     p.add_argument("--reward_resolution", type=int, default=224)
 
     # --- logging / io (identical) --------------------------------------------------------------
-    p.add_argument("--output_dir", type=str, default="./edm_logs")
+    p.add_argument("--output_dir", type=str, default="./Truncated_draft_logs")
     p.add_argument("--run_name", type=str, default="")
     p.add_argument("--save_every", type=int, default=5)
     p.add_argument("--num_checkpoint_limit", type=int, default=5)

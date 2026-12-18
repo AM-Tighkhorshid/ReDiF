@@ -74,6 +74,9 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--dataset", choices=["coco", "laion"], default="coco", help="Dataset type to evaluate on")
 parser.add_argument("--split", choices=["val", "test"], default="val", help="Dataset split to evaluate on")
 parser.add_argument("--coco_root", default="coco_dataset", help="Root folder of COCO dataset")
+parser.add_argument("--coco_year", type=int, default=2017, choices=[2014, 2017],
+                    help="COCO release. val2017 has only 5,000 images, so the standard COCO-30K "
+                         "protocol needs 2014 (val2014 has 40,504).")
 parser.add_argument("--laion_root", default="laion_dataset", help="Root folder of LAION dataset")
 parser.add_argument("--num_images", type=int, default=5000, help="Number of images to evaluate")
 parser.add_argument("--teacher_model", default="/media/external20/amirhossein_tighkhorshid/diffusion_distillation/ddpo-pytorch-main/ddpo-pytorch-main/output/distill_clip/teacher_model", help="Teacher model directory")
@@ -281,9 +284,14 @@ if KIND == "adapter":
         print("[model] the base fell back to the teacher snapshot -- correct only while "
               "config.pretrained.model == config.student.model.")
 
-TEACHER_DIR = os.path.join(TEACHER_MODEL, "evaluation_images_teacher5000_" + args.dataset)
+# The original 5k/COCO-2017 folder names are kept so existing images are still reused; any other
+# protocol gets its own folder, because generation resumes from whatever PNGs are already there and
+# images made for different prompts must never be mixed in.
+_YEAR_SUFFIX = "" if (args.dataset != "coco" or args.coco_year == 2017) else str(args.coco_year)
+TEACHER_DIR = os.path.join(
+    TEACHER_MODEL, f"evaluation_images_teacher{args.num_images}_{args.dataset}{_YEAR_SUFFIX}")
 STUDENT_DIR = args.image_dir or os.path.join(
-    STUDENT_SPEC["root"], "evaluation_images_student5000_" + args.dataset
+    STUDENT_SPEC["root"], f"evaluation_images_student{args.num_images}_{args.dataset}{_YEAR_SUFFIX}"
 )
 os.makedirs(TEACHER_DIR, exist_ok=True)
 os.makedirs(STUDENT_DIR, exist_ok=True)
@@ -460,9 +468,9 @@ def save_results(out_dir, model_name, num_steps, results):
 # --------------------
 # Dataset Loading (unchanged)
 # --------------------
-def load_coco_data(root, split, num_images):
-    ann_file = os.path.join(root, "annotations", f"captions_{split}2017.json")
-    img_dir = os.path.join(root, f"{split}2017")
+def load_coco_data(root, split, num_images, year=2017):
+    ann_file = os.path.join(root, "annotations", f"captions_{split}{year}.json")
+    img_dir = os.path.join(root, f"{split}{year}")
     with open(ann_file, "r", encoding="utf-8") as f:
         data = json.load(f)
     id_to_file = {img["id"]: img["file_name"] for img in data["images"]}
@@ -496,7 +504,7 @@ def load_laion_data(root, split, num_images):
     return prompts, gt_images
 
 if args.dataset == "coco":
-    prompts, gt_images = load_coco_data(args.coco_root, args.split, args.num_images)
+    prompts, gt_images = load_coco_data(args.coco_root, args.split, args.num_images, args.coco_year)
 elif args.dataset == "laion":
     prompts, gt_images = load_laion_data(args.laion_root, args.split, args.num_images)
 
@@ -709,7 +717,7 @@ def evaluate_model(model_name, gen_folder, prompts, gt_paths, real_img_feats, te
 # --- Shared features ---
 os.makedirs(args.cache_dir, exist_ok=True)
 cache_path = os.path.join(
-    args.cache_dir, f"realfeats_{args.dataset}_{args.split}_{args.num_images}.npz"
+    args.cache_dir, f"realfeats_{args.dataset}{_YEAR_SUFFIX}_{args.split}_{args.num_images}.npz"
 )
 if os.path.exists(cache_path):
     print(f"\nLoading cached global features from {cache_path}")
